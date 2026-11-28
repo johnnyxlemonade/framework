@@ -1,5 +1,7 @@
 Lemonade Framework
-Copyright 2026 Jan Mudrák
+Copyright 2026 Jan Mudrak <honzamudrak@gmail.com>
+
+This product includes software developed as part of the Lemonade Framework project.
 
 This product includes transliteration maps derived from URLify for PHP
 (https://github.com/jbroadway/urlify), which began as a PHP port of URLify.js

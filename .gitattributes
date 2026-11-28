@@ -2,12 +2,11 @@
 # Default text-file handling
 # ---------------------------------------------------------------
 # Automatically detect text files and normalize their line endings
-# in the Git repository.
+# to LF in the Git repository and working tree.
 #
-# File-specific rules below define the required line endings in the
-# working tree, so the repository behaves consistently across Windows,
-# Linux and macOS.
-* text=auto
+# File-specific rules below retain explicit source declarations and
+# override native Windows scripts where CRLF is required.
+* text=auto eol=lf
 
 # ---------------------------------------------------------------
 # Cross-platform source and configuration files
