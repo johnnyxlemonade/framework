@@ -16,6 +16,7 @@ namespace Lemonade\Framework\View;
 
 use Lemonade\Framework\Image\ImageViewOptions;
 use Lemonade\Framework\Image\Value\ImageReference;
+use Lemonade\Framework\Localization\TranslatorInterface;
 use LogicException;
 use RuntimeException;
 
@@ -56,6 +57,7 @@ final class View
     public function __construct(
         private readonly string $basePath = 'app/views',
         private readonly ?ViewResourceRegistry $resources = null,
+        private readonly ?TranslatorInterface $sourceTranslator = null,
     ) {
     }
 
@@ -252,6 +254,10 @@ final class View
      */
     public function lang(string $key, array $replacements = [], ?string $locale = null): string
     {
+        if ($this->helpers === null && $this->sourceTranslator !== null) {
+            return $this->sourceTranslator->get($key, $replacements, $locale);
+        }
+
         return $this->requestHelpers()->lang($key, $replacements, $locale);
     }
 
@@ -262,6 +268,10 @@ final class View
      */
     public function langGroup(string $group, ?string $locale = null): array
     {
+        if ($this->helpers === null && $this->sourceTranslator !== null) {
+            return $this->sourceTranslator->group($group, $locale);
+        }
+
         return $this->requestHelpers()->langGroup($group, $locale);
     }
 
@@ -272,6 +282,10 @@ final class View
      */
     public function langAll(?string $locale = null): array
     {
+        if ($this->helpers === null && $this->sourceTranslator !== null) {
+            return $this->sourceTranslator->all($locale);
+        }
+
         return $this->requestHelpers()->langAll($locale);
     }
 

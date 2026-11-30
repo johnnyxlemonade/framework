@@ -18,6 +18,8 @@ use Lemonade\Framework\Core\Context\Path;
 use Lemonade\Framework\Core\Framework;
 use Lemonade\Framework\Core\Health\FrameworkHealthFastPath;
 use Lemonade\Framework\Core\Kernel;
+use Lemonade\Framework\Http\Config\ErrorConfig;
+use Lemonade\Framework\Http\Error\ErrorPageRenderer;
 use Lemonade\Framework\Http\Psr\ResponseEmitter;
 use Lemonade\Framework\Image\Contract\ImageUrlResolverInterface;
 use Lemonade\Framework\Image\ImageViewHelper;
@@ -26,6 +28,8 @@ use Lemonade\Framework\Image\Value\ImageFormat;
 use Lemonade\Framework\Image\Value\ImageReference;
 use Lemonade\Framework\Localization\Config\LocalizationConfig;
 use Lemonade\Framework\Localization\Config\LocalizationUrlConfig;
+use Lemonade\Framework\Localization\LocalizationServiceProvider;
+use Lemonade\Framework\Localization\TranslationOverrideProviderInterface;
 use Lemonade\Framework\Localization\TranslatorInterface;
 use Lemonade\Framework\Routing\ControllerAction;
 use Lemonade\Framework\Routing\LocaleUrlStrategyInterface;
@@ -48,9 +52,13 @@ use Nyholm\Psr7\Factory\Psr17Factory;
 use Nyholm\Psr7\ServerRequest;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseFactoryInterface;
+use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 use RuntimeException;
 
+/**
+ * Verifies view registration and rendering across application and request scopes
+ */
 final class ViewServiceProviderTest extends TestCase
 {
     private string $root = '';
@@ -100,6 +108,48 @@ final class ViewServiceProviderTest extends TestCase
         $container->get(ViewResourceRegistry::class)->register('users', $moduleViews);
 
         self::assertSame('EDITOR', $container->get(View::class)->render('users::editor'));
+    }
+
+    public function testErrorLayoutRendersFileTranslationsWhenOverridesAreUnavailable(): void
+    {
+        $container = $this->rendererContainer();
+        (new LocalizationServiceProvider())->register($container);
+        $container->singleton(
+            TranslationOverrideProviderInterface::class,
+            static fn(): TranslationOverrideProviderInterface => throw new RuntimeException('Overrides unavailable'),
+        );
+        $this->writeLocalizedStatusView();
+        $this->writeView('layouts.error', '<main><?= $content ?></main>');
+        $errors = new ErrorPageRenderer(
+            $container->get(ApplicationContext::class),
+            new ErrorConfig('errors.404', 'status'),
+            $container,
+        );
+
+        self::assertSame('<main>Chyba|Chyba|Chyba</main>', $errors->internalServerError(new RuntimeException('Offline')));
+    }
+
+    public function testRequestRendererUsesOverridesForTheSameKeysAsTheUnboundView(): void
+    {
+        $container = $this->rendererContainer();
+        (new LocalizationServiceProvider())->register($container);
+        $overrides = self::createStub(TranslationOverrideProviderInterface::class);
+        $overrides->method('group')->willReturnCallback(
+            static fn(string $locale, string $group): array => $locale === 'cs' && $group === 'status'
+                ? ['heading' => 'Odstávka']
+                : [],
+        );
+        $container->singleton(TranslationOverrideProviderInterface::class, $overrides);
+        $this->writeLocalizedStatusView();
+
+        $scope = $container->beginScope(ScopeKind::Request);
+        try {
+            $scope->bindScopedInstance(ServerRequestInterface::class, new ServerRequest('GET', '/status'));
+            self::assertSame('Odstávka|Odstávka|Odstávka', $scope->get(ViewRendererInterface::class)->content('status'));
+        } finally {
+            $scope->close();
+        }
+        self::assertSame('Chyba|Chyba|Chyba', $container->get(View::class)->render('status'));
     }
 
     public function testRegisterSharesHelpersVariableIntoRenderedView(): void
@@ -564,6 +614,19 @@ PHP,
             $firstScope->close();
             $secondScope->close();
         }
+    }
+
+    private function writeLocalizedStatusView(): void
+    {
+        $directory = $this->root . '/app/Language/cs';
+        mkdir($directory, 0775, true);
+        file_put_contents($directory . '/status.php', "<?php return ['heading' => 'Chyba'];");
+        $this->writeView(
+            'status',
+            <<<'PHP'
+<?= $this->lang('status.heading', locale: 'cs') ?>|<?= $this->langGroup('status', 'cs')['heading'] ?>|<?= $this->langAll('cs')['status']['heading'] ?>
+PHP,
+        );
     }
 
     private function buildContainer(?string $viewBasePath, string $baseUrl): Container

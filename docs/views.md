@@ -159,8 +159,10 @@ Every request-local renderer clone receives:
 The root `View` prototype retains only application-scoped collaborators. Request bindings are
 attached only while constructing the request-local clone, and cloning that instance again discards
 the helpers and request data. Layouts and partials render on the same request-local instance, so
-they observe the same locale and CSRF session. Calling a delegated helper on a directly constructed
-or otherwise unbound `View` throws a `LogicException`; there is no global-container fallback.
+they observe the same locale and CSRF session. An unbound view requires request helpers for session, URL and image operations.
+When localization is registered, the prototype can render error templates with `lang()`,
+`langGroup()` and `langAll()` from file dictionaries. Pass the error document’s locale explicitly.
+Request-bound views use the runtime translator including configured overrides.
 
 The view layer is intentionally simple. It is suitable for classic server-rendered PHP templates
 and administration interfaces.

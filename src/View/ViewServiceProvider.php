@@ -23,6 +23,8 @@ use Lemonade\Framework\Core\Http\ResponseBuilder;
 use Lemonade\Framework\Core\ServiceProviderInterface;
 use Lemonade\Framework\Image\ImageViewHelper;
 use Lemonade\Framework\Localization\Config\LocalizationConfig;
+use Lemonade\Framework\Localization\FileTranslator;
+use Lemonade\Framework\Localization\TranslationSourceCatalogInterface;
 use Lemonade\Framework\Localization\TranslatorInterface;
 use Lemonade\Framework\Routing\UrlGenerator;
 use Lemonade\Framework\Security\Csrf\CsrfViewHelper;
@@ -100,16 +102,24 @@ final class ViewServiceProvider implements ServiceProviderInterface
         $container->singleton(View::class, static function (ContainerInterface $container): View {
             $configuredBasePath = $container->get(ViewConfig::class)->basePath;
             $resolvedBasePath = $configuredBasePath;
+            $sourceTranslator = null;
 
             if ($container->has(ApplicationContext::class)) {
-                $resolvedBasePath = $container
-                    ->get(ApplicationContext::class)
-                    ->path($configuredBasePath);
+                $context = $container->get(ApplicationContext::class);
+                $resolvedBasePath = $context->path($configuredBasePath);
+                if ($container->has(TranslationSourceCatalogInterface::class)) {
+                    $sourceTranslator = new FileTranslator(
+                        $context,
+                        $container->get(LocalizationConfig::class),
+                        sources: $container->get(TranslationSourceCatalogInterface::class),
+                    );
+                }
             }
 
             $view = new View(
                 $resolvedBasePath,
                 $container->get(ViewResourceRegistry::class),
+                $sourceTranslator,
             );
 
             $view->share('component', $container->get(ComponentRegistry::class));
