@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.0.0 - 2026-12-03
+
 - Removed the former Benchmark subsystem and its configuration, logging channel and public API.
   HTTP/SQL diagnostics now use the shared instrumentation exclusively; see
   [migration guidance](docs/http-diagnostics-foundation.md#migration-from-the-former-benchmark).
@@ -8,10 +10,6 @@
   omitted or empty `shared`, `http`, and `cli` sections as empty lists, rejected unknown keys and
   invalid section types, and made explicitly declared missing config files fail clearly across both
   source loading and production config-cache rebuilds.
-
-This project has not published tagged releases. This section summarizes notable unreleased framework changes.
-
-## Unreleased
 
 - Hardened Query Builder JOIN construction by allowlisting JOIN types, validating table references
   and aliases with the structured identifier policy, and adding ordered ON-condition bindings.

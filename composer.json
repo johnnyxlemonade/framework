@@ -199,7 +199,5 @@
     "email": "honzamudrak@gmail.com",
     "source": "https://github.com/johnnyxlemonade/framework",
     "issues": "https://github.com/johnnyxlemonade/framework/issues"
-  },
-  "minimum-stability": "dev",
-  "prefer-stable": true
+  }
 }
