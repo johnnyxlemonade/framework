@@ -14,6 +14,21 @@ composer test
 `composer qa` runs coding-standard checks, PHPStan, property tests and PHPUnit. `composer check`
 adds Composer validation, platform checks and syntax linting.
 
+## Composer Lifecycle
+
+The framework declares no automatic Composer event hooks. `composer install`, `composer update` and
+autoload generation only perform Composer's standard dependency and autoload work. Framework setup
+and operational changes remain explicit through the documented CLI commands.
+
+Autoload variants are available as manually invoked development and deployment commands:
+
+```bash
+composer autoload:dev
+composer autoload:optimize
+composer autoload:prod
+composer autoload:apcu
+```
+
 ## PHP 8.3 Style Baseline
 
 Framework source targets PHP 8.3 while supporting PHP 8.3, 8.4, 8.5 and 8.6 runtimes. Do not

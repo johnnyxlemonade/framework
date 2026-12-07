@@ -73,6 +73,8 @@ Required platform requirements:
 Official support covers PHP 8.3, 8.4, 8.5 and 8.6. The syntax and runtime target is PHP 8.3: new framework source and generated PHP source must remain PHP 8.3 compatible, even when development or CI runs on a newer supported PHP version. Framework source does not use PHP 8.4+ syntax.
 
 Composer installs the required PSR and Nyholm packages automatically.
+The framework registers no automatic Composer lifecycle scripts. Installation and autoload
+generation do not run framework-owned setup code; operational setup uses explicit CLI commands.
 
 Optional dependencies depend on selected modules and integrations:
 
