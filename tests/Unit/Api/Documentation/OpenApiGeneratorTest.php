@@ -103,7 +103,7 @@ final class OpenApiGeneratorTest extends TestCase
         $info = $document['info'] ?? null;
         self::assertIsArray($info);
         self::assertSame('Lemonade Framework API', $info['title'] ?? null);
-        self::assertSame('1.0.0', $info['version'] ?? null);
+        self::assertSame('1.0.1', $info['version'] ?? null);
         $servers = $document['servers'] ?? null;
         self::assertIsArray($servers);
         $firstServer = $servers[0] ?? null;

@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.1 - 2026-12-07
+
+### Production
+
+- Removed the automatic Composer `post-autoload-dump` hook and its notice script. Installing,
+  updating, or regenerating autoload files no longer executes framework-owned lifecycle code.
+
+### CI/CD Security
+
+- Pinned checkout, PHP setup, and Composer cache GitHub Actions to verified commit SHAs, and
+  disabled persisted checkout credentials in all read-only CI workflows.
+
+### Development Dependencies
+
+- Updated Infection from `0.35.12` to `0.35.14` without changing the existing mutation-testing
+  configuration.
+
+### Documentation
+
+- Documented the explicit Composer autoload commands and the absence of automatic Composer event
+  hooks.
+- Added a security policy covering supported releases and private vulnerability reporting.
+
 ## 1.0.0 - 2026-12-03
 
 - Removed the former Benchmark subsystem and its configuration, logging channel and public API.

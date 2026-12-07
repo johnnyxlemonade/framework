@@ -17,7 +17,7 @@ The framework is intended for projects where predictable control flow and mainta
 
 ## Status
 
-The current stable release is `1.0.0`. Public APIs follow semantic versioning.
+The current stable release is `1.0.1`. Public APIs follow semantic versioning.
 
 ## Design Goals
 
