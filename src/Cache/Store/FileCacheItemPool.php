@@ -874,6 +874,8 @@ final class FileCacheItemPool implements CacheItemPoolInterface
 
     /**
      * @param resource $handle
+     *
+     * @phpstan-impure
      */
     private function openFileMatchesPath($handle, string $path): bool
     {

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.2 - 2026-12-07
+
+### Static Analysis
+
+- Pinned PHPStan to `2.4.0` and marked the file-cache path identity check as impure so repeated
+  filesystem verification remains correctly represented during static analysis.
+
+### Development Dependencies
+
+- Updated Infection from `0.35.14` to `0.35.15` while preserving the existing mutation-testing
+  configuration.
+
+### Documentation
+
+- Updated the documented stable framework version to `1.0.2`.
+
 ## 1.0.1 - 2026-12-07
 
 ### Production

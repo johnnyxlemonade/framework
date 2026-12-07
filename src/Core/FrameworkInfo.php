@@ -20,7 +20,7 @@ namespace Lemonade\Framework\Core;
 final class FrameworkInfo
 {
     private const string NAME = 'Lemonade Framework';
-    private const string VERSION = '1.0.1';
+    private const string VERSION = '1.0.2';
     private const string POWERED_BY_HEADER = 'X-Powered-Framework';
 
     /**
