@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1 - 2026-12-16
+
+### Package Metadata
+
+- Added package authors and support contacts and clarified the Composer package description.
+
 ## 2.0.0 - 2026-12-16
 
 ### Runtime
