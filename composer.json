@@ -1,6 +1,6 @@
 {
   "name": "johnnyxlemonade/framework",
-  "description": "Modular PHP 8.3+ framework with PSR-based HTTP runtime, PSR-11 compatible DI container, provider-based bootstrap and CLI kernel.",
+  "description": "Modular PHP 8.3+ application framework with PSR-based HTTP, dependency injection, routing, database, queue, upload, image and CLI infrastructure.",
   "type": "library",
   "keywords": [
     "php-framework",
