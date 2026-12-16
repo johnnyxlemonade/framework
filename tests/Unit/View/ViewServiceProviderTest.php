@@ -16,7 +16,6 @@ use Lemonade\Framework\Core\Context\DebugMode;
 use Lemonade\Framework\Core\Context\Environment;
 use Lemonade\Framework\Core\Context\Path;
 use Lemonade\Framework\Core\Framework;
-use Lemonade\Framework\Core\Health\FrameworkHealthFastPath;
 use Lemonade\Framework\Core\Kernel;
 use Lemonade\Framework\Http\Config\ErrorConfig;
 use Lemonade\Framework\Http\Error\ErrorPageRenderer;
@@ -541,13 +540,13 @@ PHP,
         $container->get(View::class)->render('missing');
     }
 
-    public function testHealthFlowDoesNotInitializeViewLayer(): void
+    public function testStandardHealthFlowDoesNotInitializeViewLayer(): void
     {
         $kernel = $this->kernelWithDefaultConfig();
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
         $container = $kernel->container();
 
-        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
         self::assertFalse($this->hasContainerInstance($container, ViewConfigResolver::class));
         self::assertFalse($this->hasContainerInstance($container, \Lemonade\Framework\View\Config\ViewConfig::class));
         self::assertFalse($this->hasContainerInstance($container, ViewHelpers::class));
@@ -713,9 +712,6 @@ PHP,
             $container,
             $framework,
             new ResponseEmitter(),
-            new FrameworkHealthFastPath(
-                $container->get(ConfigDefinitionRegistry::class),
-            ),
             $container->get(\Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation::class),
         );
     }
@@ -725,6 +721,9 @@ PHP,
         $configDir = $this->root . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'Config';
         if (!is_dir($configDir)) {
             mkdir($configDir, 0775, true);
+        }
+        if (!is_dir($this->root . DIRECTORY_SEPARATOR . 'public')) {
+            mkdir($this->root . DIRECTORY_SEPARATOR . 'public', 0775, true);
         }
 
         $this->writeKernelConfigFile(

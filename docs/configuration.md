@@ -401,14 +401,13 @@ delete framework-owned config cache files
 -> next production CLI command rebuilds CLI cache
 ```
 
-## Health fast path note
+## Health endpoint lifecycle
 
-The framework health fast path can reuse the same compiled HTTP config cache when it is fresh, but compiled config cache is not required for the health endpoint to exist.
+The framework health endpoint uses the same configuration loading and HTTP bootstrap as every
+other route. Production may reuse the standard compiled HTTP configuration cache when it is fresh;
+non-production loads the declared source configuration normally. There is no separate health
+configuration snapshot or pre-bootstrap dispatch path.
 
-Current behavior:
-
-- production health fast path prefers compiled HTTP config cache when valid
-- non-production health fast path uses lightweight config-only resolution without full provider/bootstrap lifecycle
-- protected or disabled health configuration falls back to the normal HTTP lifecycle
-
-The health endpoint contract therefore stays the same across environments even though the config lookup path is lighter than a full HTTP bootstrap.
+A successful health response therefore requires successful provider registration and boot, route
+registration, middleware execution and controller dispatch. Monitoring that previously treated the
+endpoint as a process-only liveness check should account for this application-bootstrap dependency.

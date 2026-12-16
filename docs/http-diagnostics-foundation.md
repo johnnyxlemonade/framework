@@ -10,7 +10,7 @@ boundary. It records one `hrtime(true)` origin before request construction and
 configuration loading. Kernel owns request-scope creation and closes it in `finally`.
 The boundary completes after bootstrap, dispatch, middleware unwinding, scope cleanup
 and conversion of escaping errors into HTTP responses. Health responses use exactly
-the same boundary, even when full provider bootstrap is skipped.
+the same full provider, routing and middleware lifecycle.
 
 `Framework::run()` uses the same boundary around its standalone scope. Its existing
 exception propagation contract is preserved: an unconverted exception still escapes,
@@ -78,7 +78,7 @@ that instance explicitly; their optional default instrument remains inactive.
 lexical operation and releases both totals and observer in `finally`.
 
 SQL collection starts after configuration for a YAML-configured profiler or header-only
-exposure, before provider bootstrap and health dispatch. An explicitly supplied early
+exposure, before provider bootstrap and request dispatch. An explicitly supplied early
 factory can start it before configuration. Configuration files should declare configuration, not execute SQL.
 Request logging alone does not activate SQL. Two scalar aggregates track attempted
 queries and unrounded duration. SQL, bindings, results and database exceptions are
@@ -122,7 +122,7 @@ config:
 
 The HTTP boundary examines only these explicitly configured application providers for
 `HttpDiagnosticsObserverFactoryInterface` after configuration loads. It creates the first
-active observer before health dispatch and provider bootstrap, using `ProviderFactory` and
+active observer before provider bootstrap and request dispatch, using `ProviderFactory` and
 the original monotonic origin. The provider also registers its UI and renderer services in
 the ordinary provider lifecycle. The factory constructor and `create()` must be bootstrap-safe;
 constructor dependencies must already exist as explicit root bindings. Factories must not rely
@@ -136,7 +136,7 @@ Remove its YAML entry when deploying without the optional package.
 Configuration must be read before its provider list is known. Consequently YAML integration
 cannot observe SQL or checkpoints emitted while loading configuration, nor configuration
 failures before activation. HTTP duration still includes that time through the common origin.
-It captures provider bootstrap SQL, routes, health and dispatch. No missing configuration
+It captures provider bootstrap SQL, route registration and dispatch. No missing configuration
 checkpoint is synthesized. Explicit earlier `Kernel::bootstrap()` remains outside the interval.
 
 For exceptional integrations needing pre-configuration observation, the existing explicit

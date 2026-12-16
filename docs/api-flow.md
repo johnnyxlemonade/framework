@@ -68,7 +68,12 @@ GET /api/framework/openapi.json
 GET /api/framework/docs
 ```
 
-`/api/framework/health` is a public runtime availability endpoint.
+`/api/framework/health` is a public runtime availability endpoint by default. It is registered by
+`FrameworkApiEndpointProvider`, matched by the standard router and handled by `HealthController`
+through the ordinary authorization, CORS, middleware and response pipeline. Its response confirms
+that application configuration and bootstrap completed successfully; it is not a process-only
+liveness bypass. Bootstrap or middleware failures use the normal HTTP error response instead of a
+synthetic successful health response.
 
 `/api/framework/openapi.json` returns generated OpenAPI 3.1 specification.
 

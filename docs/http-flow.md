@@ -20,8 +20,6 @@ or Kernel::run($request)
    -> otherwise activate an observer factory from explicitly configured application providers
    -> create a Request scope
    -> bind the provided ServerRequestInterface only in that scope
-   -> try the framework health fast-path
-      -> on a public health hit, create and return the response without full bootstrap
 -> Kernel::bootstrap()
    -> apply runtime app config
    -> register core providers
@@ -75,7 +73,7 @@ Each `Kernel::run()` call creates a `Request` scope and binds its exact
 `ServerRequestInterface` only in that scope. Bootstrap and application-provider registration
 remain requestless: the root container never stores a request-specific binding. The scope is closed
 in a `finally` block after a normal response, a not-found response, or any middleware/controller
-exception. This also applies to the health fast path.
+exception. This also applies to the framework health endpoint.
 
 `HttpInstrumentation` owns one HTTP interval and shares `DatabaseInstrumentation` with root-owned
 connections. `Kernel::run()` and `Kernel::handle()` use the same boundary, including health and
@@ -84,10 +82,11 @@ dispatches in the caller's scope without starting another interval. Logging, hea
 Profiler publication and response emission are outside the measured interval. See
 [HTTP diagnostics](http-diagnostics-foundation.md) for consumer activation and SQL boundaries.
 
-Configuration definitions are loaded before the Request scope is created. The health fast-path runs
-after the request is bound locally but before `Kernel::bootstrap()`: a matching public health request
-therefore skips full provider registration, route loading, middleware and controller dispatch. A
-health miss continues with the ordinary bootstrap and request pipeline.
+Configuration definitions are loaded before the Request scope is created. Every request then uses
+the same bootstrap, middleware, routing and controller lifecycle. The framework health endpoint is
+registered by `FrameworkApiEndpointProvider` and dispatched to `HealthController` through that
+ordinary path; it does not bypass application providers or middleware. A health request therefore
+reports HTTP runtime availability only after application bootstrap succeeds.
 
 Services resolved for the request pipeline, route middleware, dispatch handler and controller use
 the active scoped container. Therefore `ContainerInterface` injected into a request-scoped or
@@ -167,8 +166,8 @@ metadata fails resolution, while malformed forwarding metadata from an untrusted
 An empty `allowed_hosts` list approves no request-derived host, and a wildcard matches only proper
 subdomains at a DNS-label boundary.
 
-The kernel resolves and request-scope binds this context before the health fast-path, middleware,
-sessions, controller dispatch, and request logging. Invalid trusted metadata produces a generic
+The kernel resolves and request-scope binds this context before bootstrap, middleware, sessions,
+controller dispatch, and request logging. Invalid trusted metadata produces a generic
 `400 Bad Request`, including in debug mode. `HttpRequestInspector`, `ServerHelper`, `ServerBag`,
 `BaseUrlResolver`, session cookies, and reCAPTCHA client-IP submission consume that same context and
 do not parse proxy headers independently.

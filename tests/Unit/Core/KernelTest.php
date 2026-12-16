@@ -9,6 +9,7 @@ use Lemonade\Framework\Container\Container;
 use Lemonade\Framework\Container\ContainerBuilderInterface;
 use Lemonade\Framework\Container\Exception\ScopedContainerClosedException;
 use Lemonade\Framework\Container\ScopedContainerInterface;
+use Lemonade\Framework\Core\BootableServiceProviderInterface;
 use Lemonade\Framework\Core\Config\ConfigLoader;
 use Lemonade\Framework\Core\Config\Definition\ConfigDefinitionRegistry;
 use Lemonade\Framework\Core\Context\ApplicationContext;
@@ -16,7 +17,6 @@ use Lemonade\Framework\Core\Context\DebugMode;
 use Lemonade\Framework\Core\Context\Environment;
 use Lemonade\Framework\Core\Context\Path;
 use Lemonade\Framework\Core\Framework;
-use Lemonade\Framework\Core\Health\FrameworkHealthFastPath;
 use Lemonade\Framework\Core\Kernel;
 use Lemonade\Framework\Core\KernelFactory;
 use Lemonade\Framework\Http\Middleware\ErrorHandlingMiddleware;
@@ -47,6 +47,9 @@ final class KernelTest extends TestCase
         mkdir($this->root . DIRECTORY_SEPARATOR . 'public', 0775, true);
         KernelRequestContextCaptureMiddleware::reset();
         KernelBootstrapFailureProbe::reset();
+        KernelHealthLifecycleProvider::reset();
+        KernelFailingRegistrationProvider::reset();
+        KernelFailingBootProvider::reset();
         $this->writeDefaultConfigFiles();
     }
 
@@ -201,8 +204,8 @@ final class KernelTest extends TestCase
         );
         $kernel = $this->kernel(true, Environment::Development);
 
-        $first = $kernel->run(new ServerRequest('GET', '/anything'));
-        $second = $kernel->run(new ServerRequest('GET', '/anything'));
+        $first = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $second = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
         self::assertSame(500, $first->getStatusCode());
         self::assertSame(500, $second->getStatusCode());
@@ -443,7 +446,7 @@ final class KernelTest extends TestCase
         self::assertSame(209, http_response_code());
     }
 
-    public function testKernelFactoryWiresHealthFastPathForDefaultHealthRequest(): void
+    public function testKernelFactoryRunsDefaultHealthThroughStandardLifecycle(): void
     {
         $context = new ApplicationContext(
             Environment::Testing,
@@ -454,8 +457,8 @@ final class KernelTest extends TestCase
         $kernel = (new KernelFactory())->create($context);
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
-        self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
 
         $definitions = $kernel->container()->get(ConfigDefinitionRegistry::class);
         self::assertCount(2, $definitions->entriesFor(ApiConfigDefinition::moduleKey()));
@@ -465,7 +468,7 @@ final class KernelTest extends TestCase
         self::assertCount(2, $definitions->entriesFor(ApiConfigDefinition::moduleKey()));
     }
 
-    public function testHealthFastPathClosesTheRequestScope(): void
+    public function testStandardHealthLifecycleClosesTheRequestScope(): void
     {
         $context = new ApplicationContext(
             Environment::Testing,
@@ -479,20 +482,99 @@ final class KernelTest extends TestCase
             $container,
             $framework,
             new ResponseEmitter(),
-            new FrameworkHealthFastPath(
-                $container->get(ConfigDefinitionRegistry::class),
-            ),
             $container->get(\Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation::class),
         );
 
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
-        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
         $scope = $container->lastScope;
         self::assertInstanceOf(ScopedContainerInterface::class, $scope);
 
         $this->expectException(ScopedContainerClosedException::class);
         $scope->get('anything');
+    }
+
+    public function testHealthRequestBootsApplicationProviderAndRunsGlobalMiddleware(): void
+    {
+        $this->writeConfigFile(
+            'Config.yaml',
+            "shared:\n  - App\n  - Api\n  - Providers\nhttp: []\ncli:\n  - Commands\n",
+        );
+        $this->writeConfigFile(
+            'Providers.yaml',
+            "module: providers\nconfig:\n  providers:\n    - Lemonade\\Framework\\Tests\\Unit\\Core\\KernelHealthLifecycleProvider\n",
+        );
+        $kernel = $this->kernel(false);
+
+        $firstResponse = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $secondResponse = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $match = $kernel->container()->get(Router::class)->match(
+            new ServerRequest('GET', '/api/framework/health'),
+        );
+
+        self::assertSame(200, $firstResponse->getStatusCode());
+        self::assertSame(200, $secondResponse->getStatusCode());
+        self::assertSame('executed', $firstResponse->getHeaderLine('X-Health-Lifecycle'));
+        self::assertSame('executed', $secondResponse->getHeaderLine('X-Health-Lifecycle'));
+        self::assertSame(1, KernelHealthLifecycleProvider::$registrations);
+        self::assertSame(1, KernelHealthLifecycleProvider::$boots);
+        self::assertSame(2, KernelHealthLifecycleMiddleware::$calls);
+        self::assertInstanceOf(
+            \Lemonade\Framework\Routing\RouteMatch::class,
+            KernelHealthLifecycleMiddleware::$match,
+        );
+        self::assertSame('framework.health', KernelHealthLifecycleMiddleware::$match->name());
+        self::assertInstanceOf(\Lemonade\Framework\Routing\RouteMatch::class, $match);
+        self::assertSame(
+            \Lemonade\Framework\Api\Framework\Health\HealthController::class,
+            $match->controller(),
+        );
+        self::assertSame('framework.health', $match->name());
+    }
+
+    public function testHealthRequestPreservesFinalProviderRegistrationFailure(): void
+    {
+        $this->writeConfigFile(
+            'Config.yaml',
+            "shared:\n  - App\n  - Api\n  - Providers\nhttp: []\ncli:\n  - Commands\n",
+        );
+        $this->writeConfigFile(
+            'Providers.yaml',
+            "module: providers\nconfig:\n  providers:\n    - Lemonade\\Framework\\Tests\\Unit\\Core\\KernelFailingRegistrationProvider\n",
+        );
+        $kernel = $this->kernel(true, Environment::Development);
+
+        $first = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $second = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+
+        self::assertSame(500, $first->getStatusCode());
+        self::assertSame(500, $second->getStatusCode());
+        self::assertStringContainsString('health provider registration failed', (string) $first->getBody());
+        self::assertStringContainsString('health provider registration failed', (string) $second->getBody());
+        self::assertSame(1, KernelFailingRegistrationProvider::$attempts);
+    }
+
+    public function testHealthRequestPreservesFinalProviderBootFailure(): void
+    {
+        $this->writeConfigFile(
+            'Config.yaml',
+            "shared:\n  - App\n  - Api\n  - Providers\nhttp: []\ncli:\n  - Commands\n",
+        );
+        $this->writeConfigFile(
+            'Providers.yaml',
+            "module: providers\nconfig:\n  providers:\n    - Lemonade\\Framework\\Tests\\Unit\\Core\\KernelFailingBootProvider\n",
+        );
+        $kernel = $this->kernel(true, Environment::Development);
+
+        $first = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $second = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+
+        self::assertSame(500, $first->getStatusCode());
+        self::assertSame(500, $second->getStatusCode());
+        self::assertStringContainsString('health provider boot failed', (string) $first->getBody());
+        self::assertStringContainsString('health provider boot failed', (string) $second->getBody());
+        self::assertSame(1, KernelFailingBootProvider::$attempts);
     }
 
     public function testEachRequestUsesAnIsolatedScopeWithoutLeakingRequestIntoRoot(): void
@@ -616,7 +698,7 @@ final class KernelTest extends TestCase
         self::assertSame('local.example', $context->host());
     }
 
-    public function testTrustedMalformedProxyMetadataReturnsSafeBadRequestBeforeHealthFastPath(): void
+    public function testTrustedMalformedProxyMetadataReturnsSafeBadRequestBeforeBootstrap(): void
     {
         $this->writeHttpServerConfig();
         $kernel = $this->kernel(true, Environment::Development);
@@ -633,7 +715,7 @@ final class KernelTest extends TestCase
         self::assertFalse($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testUntrustedSpoofedProxyMetadataCannotBreakHealthFastPath(): void
+    public function testUntrustedSpoofedProxyMetadataCannotBreakHealthLifecycle(): void
     {
         $this->writeHttpServerConfig();
         $kernel = $this->kernel(false);
@@ -646,9 +728,10 @@ final class KernelTest extends TestCase
             ->withHeader('X-Forwarded-Proto', 'javascript');
 
         self::assertSame(200, $kernel->run($request)->getStatusCode());
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testMalformedHostReturnsSafeBadRequestBeforeHealthFastPath(): void
+    public function testMalformedHostReturnsSafeBadRequestBeforeBootstrap(): void
     {
         $kernel = $this->kernel(true, Environment::Development);
         $request = (new ServerRequest(
@@ -804,7 +887,7 @@ final class KernelTest extends TestCase
             $stack->insertAfter(ErrorHandlingMiddleware::class, KernelThrowingScopeMiddleware::class);
         });
 
-        $response = $kernel->run(new ServerRequest('GET', '/missing'));
+        $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
         self::assertSame(500, $response->getStatusCode());
         $scope = KernelThrowingScopeMiddleware::$container;
@@ -832,9 +915,6 @@ final class KernelTest extends TestCase
             $container,
             $framework,
             new ResponseEmitter(),
-            new FrameworkHealthFastPath(
-                $container->get(ConfigDefinitionRegistry::class),
-            ),
             $container->get(\Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation::class),
         );
     }
@@ -1019,6 +1099,93 @@ final class KernelRequestContextCaptureMiddleware implements MiddlewareInterface
     }
 }
 
+final class KernelHealthLifecycleProvider implements \Lemonade\Framework\Core\ServiceProviderInterface, BootableServiceProviderInterface
+{
+    public static int $registrations = 0;
+    public static int $boots = 0;
+
+    public static function reset(): void
+    {
+        self::$registrations = 0;
+        self::$boots = 0;
+        KernelHealthLifecycleMiddleware::$calls = 0;
+        KernelHealthLifecycleMiddleware::$match = null;
+    }
+
+    public function register(\Lemonade\Framework\Container\ContainerBuilderInterface $container): void
+    {
+        self::$registrations++;
+        $container->scoped(KernelHealthLifecycleMiddleware::class, KernelHealthLifecycleMiddleware::class);
+    }
+
+    public function boot(\Lemonade\Framework\Container\ContainerInterface $container): void
+    {
+        self::$boots++;
+        $container->get(MiddlewareStack::class)->insertAfter(
+            \Lemonade\Framework\Api\Http\Middleware\ApiAuthorizationMiddleware::class,
+            KernelHealthLifecycleMiddleware::class,
+        );
+    }
+}
+
+final class KernelHealthLifecycleMiddleware implements MiddlewareInterface
+{
+    public static int $calls = 0;
+
+    public static ?\Lemonade\Framework\Routing\RouteMatch $match = null;
+
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        self::$calls++;
+        $match = $request->getAttribute(RouteRequestAttributes::MATCH);
+        self::$match = $match instanceof \Lemonade\Framework\Routing\RouteMatch ? $match : null;
+
+        return $handler->handle($request)->withHeader('X-Health-Lifecycle', 'executed');
+    }
+}
+
+final class KernelFailingRegistrationProvider implements \Lemonade\Framework\Core\ServiceProviderInterface
+{
+    public static int $attempts = 0;
+
+    private static ?\RuntimeException $failure = null;
+
+    public static function reset(): void
+    {
+        self::$attempts = 0;
+        self::$failure = new \RuntimeException('health provider registration failed');
+    }
+
+    public function register(\Lemonade\Framework\Container\ContainerBuilderInterface $container): never
+    {
+        self::$attempts++;
+
+        throw self::$failure ?? new \RuntimeException('health provider registration failed');
+    }
+}
+
+final class KernelFailingBootProvider implements \Lemonade\Framework\Core\ServiceProviderInterface, BootableServiceProviderInterface
+{
+    public static int $attempts = 0;
+
+    private static ?\RuntimeException $failure = null;
+
+    public static function reset(): void
+    {
+        self::$attempts = 0;
+        self::$failure = new \RuntimeException('health provider boot failed');
+    }
+
+    public function register(\Lemonade\Framework\Container\ContainerBuilderInterface $container): void {}
+
+    public function boot(\Lemonade\Framework\Container\ContainerInterface $container): never
+    {
+        self::$attempts++;
+
+        throw self::$failure ?? new \RuntimeException('health provider boot failed');
+    }
+}
+
 namespace App\Controllers;
 
 use Nyholm\Psr7\Factory\Psr17Factory;
@@ -1174,7 +1341,7 @@ final class KernelBootstrapFailureProbe
     }
 }
 
-final class KernelScopeTrackingContainer implements \Lemonade\Framework\Container\ContainerInterface, \Lemonade\Framework\Container\ContainerBuilderInterface, \Lemonade\Framework\Container\ScopeFactoryInterface
+final class KernelScopeTrackingContainer implements \Lemonade\Framework\Container\ContainerInterface, \Lemonade\Framework\Container\ContainerBuilderInterface, \Lemonade\Framework\Container\ScopeFactoryInterface, \Lemonade\Framework\Container\TaggedServicesInterface
 {
     public ?\Lemonade\Framework\Container\ScopedContainerInterface $lastScope = null;
 

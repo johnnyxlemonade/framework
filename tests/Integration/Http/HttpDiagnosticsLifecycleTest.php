@@ -133,7 +133,8 @@ ROUTES);
             self::assertSame(1, $capture->completedCount);
             self::assertSame(0, $capture->metrics->sqlCount());
         }
-        self::assertNotContains(HttpCheckpoint::BootstrapStarted, $factory->captures[0]->checkpoints);
+        self::assertContains(HttpCheckpoint::BootstrapStarted, $factory->captures[0]->checkpoints);
+        self::assertContains(HttpCheckpoint::ControllerActionFinished, $factory->captures[0]->checkpoints);
         self::assertNotContains(HttpCheckpoint::ControllerActionFinished, $factory->captures[1]->checkpoints);
         $db = $kernel->container()->get(DatabaseInstrumentation::class);
         $db->collect(static function (DatabaseMeasurements $measurements): void {

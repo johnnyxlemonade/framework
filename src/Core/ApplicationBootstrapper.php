@@ -33,9 +33,8 @@ use Throwable;
 /**
  * Coordinates the shared root-container bootstrap for application entrypoints.
  *
- * Configuration is deliberately loaded separately from the complete bootstrap:
- * the HTTP kernel needs its configuration before creating the request scope and
- * evaluating the health fast-path.
+ * Configuration is deliberately loaded separately from the complete bootstrap
+ * so the HTTP kernel can resolve trusted request metadata before dispatch.
  *
  * @internal
  */

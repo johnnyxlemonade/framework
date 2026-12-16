@@ -20,15 +20,12 @@ use Lemonade\Framework\Cli\ConsoleServiceProvider;
 use Lemonade\Framework\Container\Container;
 use Lemonade\Framework\Container\ContainerBuilderInterface;
 use Lemonade\Framework\Core\Config;
-use Lemonade\Framework\Core\Config\ApplicationConfigCache;
 use Lemonade\Framework\Core\Config\ConfigLoader;
-use Lemonade\Framework\Core\Config\Definition\ConfigDefinitionRegistry;
 use Lemonade\Framework\Core\Context\ApplicationContext;
 use Lemonade\Framework\Core\Context\DebugMode;
 use Lemonade\Framework\Core\Context\Environment;
 use Lemonade\Framework\Core\Context\Path;
 use Lemonade\Framework\Core\Framework;
-use Lemonade\Framework\Core\Health\FrameworkHealthFastPath;
 use Lemonade\Framework\Core\Kernel;
 use Lemonade\Framework\Core\ServiceProviderInterface;
 use Lemonade\Framework\Http\Error\ExceptionResponseResolverInterface;
@@ -40,7 +37,6 @@ use Lemonade\Framework\Routing\ControllerAction;
 use Lemonade\Framework\Routing\Router;
 use Lemonade\Framework\Routing\RouteRequestAttributes;
 use Nyholm\Psr7\ServerRequest;
-use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -89,6 +85,66 @@ final class FrameworkApiEndpointsTest extends TestCase
 
         self::assertSame('', is_string($output) ? $output : '');
         self::assertSame(200, http_response_code());
+    }
+
+    public function testHealthOptionsUsesStandardOptionsMiddleware(): void
+    {
+        $response = $this->kernel()->run(new ServerRequest('OPTIONS', '/api/framework/health'));
+
+        self::assertSame(204, $response->getStatusCode());
+        self::assertSame('GET, HEAD, OPTIONS', $response->getHeaderLine('Allow'));
+        self::assertSame('', (string) $response->getBody());
+    }
+
+    public function testUnsupportedHealthMethodDoesNotDispatchController(): void
+    {
+        $response = $this->kernel()->run(new ServerRequest('POST', '/api/framework/health'));
+
+        self::assertSame(404, $response->getStatusCode());
+    }
+
+    public function testSimilarHealthUrlDoesNotMatchFrameworkRoute(): void
+    {
+        $response = $this->kernel()->run(new ServerRequest('GET', '/api/framework/health-check'));
+
+        self::assertSame(404, $response->getStatusCode());
+    }
+
+    public function testHealthResponseUsesStandardCorsMiddleware(): void
+    {
+        $this->writeConfigFile(
+            'Config.yaml',
+            "shared:\n  - App\n  - Api\n  - Cors\nhttp: []\ncli:\n  - Commands\n",
+        );
+        $this->writeConfigFile(
+            'Cors.yaml',
+            "module: cors\nconfig:\n  enabled: true\n  allowed_origins:\n    - https://app.test\n  allowed_methods:\n    - GET\n    - OPTIONS\n",
+        );
+        $request = (new ServerRequest('GET', '/api/framework/health'))
+            ->withHeader('Origin', 'https://app.test');
+
+        $response = $this->kernel()->run($request);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('https://app.test', $response->getHeaderLine('Access-Control-Allow-Origin'));
+    }
+
+    public function testHealthTimestampUsesConfiguredApplicationTimezone(): void
+    {
+        $this->writeConfigFile(
+            'App.yaml',
+            "module: app\nconfig:\n  timezone: Pacific/Kiritimati\n",
+        );
+
+        $response = $this->kernel()->run(new ServerRequest('GET', '/api/framework/health'));
+        $decoded = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        $meta = $decoded['meta'] ?? null;
+        self::assertIsArray($meta);
+        $timestamp = $meta['timestamp'] ?? null;
+        self::assertIsString($timestamp);
+
+        self::assertSame('+14:00', (new \DateTimeImmutable($timestamp))->format('P'));
     }
 
     public function testGetOpenApiWithoutTokenReturns401ProblemJson(): void
@@ -492,7 +548,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($config->framework()->docs()->enabled());
     }
 
-    public function testProductionHealthFastPathReturnsSameContractWithoutHttpBootstrap(): void
+    public function testProductionHealthUsesStandardBootstrapAndKeepsResponseContract(): void
     {
         $this->warmHttpConfigCache();
         $kernel = $this->kernelProduction();
@@ -502,22 +558,18 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertSame(200, $response->getStatusCode());
         self::assertSame('application/json; charset=utf-8', $response->getHeaderLine('Content-Type'));
         self::assertSame('Lemonade Framework / 1.0.2', $response->getHeaderLine('X-Powered-Framework'));
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
-        self::assertFalse($kernel->container()->has(ApiConfig::class));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(ApiConfig::class));
     }
 
-    #[RunInSeparateProcess]
-    public function testTestingHealthFastPathDoesNotUseCompiledConfigCache(): void
+    public function testTestingHealthUsesStandardBootstrap(): void
     {
-        self::assertFalse(class_exists(ApplicationConfigCache::class, false));
-
         $kernel = $this->kernel();
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
-        self::assertFalse($kernel->container()->has(ApiConfig::class));
-        self::assertFalse(class_exists(ApplicationConfigCache::class, false));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(ApiConfig::class));
     }
 
     public function testProductionProtectedHealthDoesNotBypassHttpSecurityFlow(): void
@@ -535,7 +587,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingHealthFastPathRespectsCustomApiPrefix(): void
+    public function testHealthRouteRespectsCustomApiPrefix(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -546,10 +598,10 @@ final class FrameworkApiEndpointsTest extends TestCase
         $response = $kernel->run(new ServerRequest('GET', '/internal/framework/health'));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingHealthFastPathRespectsCustomHealthRoute(): void
+    public function testHealthRouteRespectsCustomPath(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -560,10 +612,10 @@ final class FrameworkApiEndpointsTest extends TestCase
         $response = $kernel->run(new ServerRequest('GET', '/api/status'));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingHealthFastPathRespectsCustomPrefixAndHealthRoute(): void
+    public function testHealthRouteRespectsCustomPrefixAndPath(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -574,10 +626,10 @@ final class FrameworkApiEndpointsTest extends TestCase
         $response = $kernel->run(new ServerRequest('GET', '/internal/status'));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingHealthDisabledFallsBackToStandardLifecycle(): void
+    public function testDisabledHealthIsNotRegistered(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -591,7 +643,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingApiDisabledFallsBackToStandardLifecycle(): void
+    public function testDisabledApiDoesNotRegisterHealth(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -605,7 +657,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingProtectedHealthFallsBackToStandardLifecycle(): void
+    public function testProtectedHealthUsesStandardAuthorization(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -619,7 +671,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingInternalHealthRejectsExternalAdminThroughStandardLifecycle(): void
+    public function testInternalHealthRejectsExternalAdminThroughStandardAuthorization(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -635,7 +687,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testTestingOldDefaultHealthUrlDoesNotHitFastPathAfterCustomConfiguration(): void
+    public function testOldDefaultHealthUrlDoesNotMatchAfterCustomConfiguration(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -649,7 +701,7 @@ final class FrameworkApiEndpointsTest extends TestCase
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
     }
 
-    public function testProductionHealthFastPathRespectsCustomPrefixAndRouteWithWarmCache(): void
+    public function testProductionHealthRespectsCustomPrefixAndRouteWithWarmCache(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -661,11 +713,11 @@ final class FrameworkApiEndpointsTest extends TestCase
         $response = $kernel->run(new ServerRequest('GET', '/internal/status'));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(MiddlewareStack::class));
-        self::assertFalse($kernel->container()->has(ApiConfig::class));
+        self::assertTrue($kernel->container()->has(MiddlewareStack::class));
+        self::assertTrue($kernel->container()->has(ApiConfig::class));
     }
 
-    public function testProductionOldDefaultHealthUrlDoesNotHitFastPathAfterCustomConfiguration(): void
+    public function testProductionOldDefaultHealthUrlDoesNotMatchAfterCustomConfiguration(): void
     {
         $this->writeConfigFile(
             'Api.yaml',
@@ -695,9 +747,6 @@ final class FrameworkApiEndpointsTest extends TestCase
             $container,
             $framework,
             new ResponseEmitter(),
-            new FrameworkHealthFastPath(
-                $container->get(ConfigDefinitionRegistry::class),
-            ),
             $container->get(\Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation::class),
         );
     }
@@ -720,9 +769,6 @@ final class FrameworkApiEndpointsTest extends TestCase
             $container,
             $framework,
             new ResponseEmitter(),
-            new FrameworkHealthFastPath(
-                $container->get(ConfigDefinitionRegistry::class),
-            ),
             $container->get(\Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation::class),
         );
     }

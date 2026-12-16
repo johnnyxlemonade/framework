@@ -21,9 +21,8 @@ final class KernelFactoryTest extends TestCase
         $this->root = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'lemonade-kernel-factory-' . uniqid('', true);
         $configDir = $this->root . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'Config';
 
-        if (!is_dir($configDir)) {
-            mkdir($configDir, 0775, true);
-        }
+        mkdir($configDir, 0775, true);
+        mkdir($this->root . DIRECTORY_SEPARATOR . 'public', 0775, true);
 
         file_put_contents(
             $configDir . DIRECTORY_SEPARATOR . 'Config.yaml',
@@ -48,7 +47,7 @@ final class KernelFactoryTest extends TestCase
         $this->deleteRecursive($this->root);
     }
 
-    public function testCreateBuildsKernelWithHealthFastPathDependency(): void
+    public function testCreateBuildsKernelWithStandardHealthLifecycle(): void
     {
         $context = new ApplicationContext(
             Environment::Testing,
@@ -59,8 +58,8 @@ final class KernelFactoryTest extends TestCase
         $kernel = (new KernelFactory())->create($context);
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
 
-        self::assertSame(200, $response->getStatusCode());
-        self::assertFalse($kernel->container()->has(\Lemonade\Framework\Http\Middleware\MiddlewareStack::class));
+        self::assertSame(200, $response->getStatusCode(), (string) $response->getBody());
+        self::assertTrue($kernel->container()->has(\Lemonade\Framework\Http\Middleware\MiddlewareStack::class));
     }
 
     private function deleteRecursive(string $path): void

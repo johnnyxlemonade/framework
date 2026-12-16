@@ -21,7 +21,6 @@ use Lemonade\Framework\Container\ScopeKind;
 use Lemonade\Framework\Core\Context\ApplicationContext;
 use Lemonade\Framework\Core\Diagnostics\ExceptionLogger;
 use Lemonade\Framework\Core\Diagnostics\PhpDiagnostics;
-use Lemonade\Framework\Core\Health\FrameworkHealthFastPath;
 use Lemonade\Framework\Http\HttpStatus;
 use Lemonade\Framework\Http\Psr\ResponseEmitter;
 use Lemonade\Framework\Http\Request\Exception\InvalidRequestMetadataException;
@@ -58,7 +57,6 @@ final class Kernel
         private readonly ContainerInterface $container,
         private readonly Framework $framework,
         private readonly ResponseEmitter $emitter,
-        private readonly FrameworkHealthFastPath $healthFastPath,
         private readonly HttpInstrumentation $diagnostics,
     ) {
         $this->bootstrapper = new ApplicationBootstrapper(
@@ -135,11 +133,6 @@ final class Kernel
                     try {
                         $scope->bindScopedInstance(ServerRequestInterface::class, $current);
                         $scope->bindScopedInstance(ResolvedRequestContext::class, $requestContext);
-                        $response = $this->healthFastPath->tryHandle($current);
-                        if ($response !== null) {
-                            return $response;
-                        }
-
                         $this->bootstrap();
 
                         return $this->framework->runInScope($scope, $current);

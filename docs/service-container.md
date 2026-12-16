@@ -101,7 +101,7 @@ on singletons, and transients may depend on scoped services only when they are r
 active scope.
 
 `Kernel::run()` automatically creates a `Request` scope, binds the PSR-7 request only in that scope,
-and closes it in `finally`, including error and health-fast-path responses. HTTP middleware,
+and closes it in `finally`, including error and health responses. HTTP middleware,
 dispatch and controller resolution use this active scope. `CliKernel` creates a `Command` scope
 only for a selected command, binding `CommandContext`, `CommandInput` and `CommandOutput`; list,
 help and unknown-command handling remain scope-free. Queue class-string handlers run in an
