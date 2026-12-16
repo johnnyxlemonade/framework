@@ -84,7 +84,7 @@ final readonly class UploadServiceProvider implements ServiceProviderInterface, 
             $container->get(CommandRegistry::class)->registerDefinition(new CommandDefinition(
                 name: 'upload:chunks:cleanup',
                 commandClass: ChunkUploadCleanupCommand::class,
-                description: 'Remove expired chunk sessions and orphaned upload staging files.',
+                description: 'Remove expired chunk sessions and orphaned target-local upload work files.',
             ));
         }
     }

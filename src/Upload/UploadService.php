@@ -56,39 +56,56 @@ final readonly class UploadService
         ?string $publicationToken = null,
         bool $allowExistingIdentical = false,
     ): UploadedFile {
+        [$targetDir, $relativeDir, $token, $partPath] = $this->target(
+            $options->targetDirectory(),
+            $options->targetRelativeDirectory(),
+            $publicationToken,
+        );
         $staged = null;
 
         try {
-            $staged = $this->staging->stage($file, $options->maxBytes());
-            $mime = $this->fileValidator->validate($staged, $options);
+            $staged = $this->staging->stage($file, $options->maxBytes(), $partPath);
 
-            $extension = $this->clientExtension($staged);
-            $storedFilename = $this->storage->generateFilename($extension, $publicationToken);
-            $shard = $this->directories->shard(pathinfo($storedFilename, PATHINFO_FILENAME));
-            $targetDir = $this->storage->ensureTargetDirectory(
-                rtrim($options->targetDirectory() . '/' . $shard, '/'),
-            );
-            $storedPath = $this->storage->buildPath($targetDir, $storedFilename);
-            $storedRelativePath = $this->storage->buildRelativePath(
-                rtrim($options->targetRelativeDirectory() . '/' . $shard, '/'),
-                $storedFilename,
-            );
-            $size = $this->storage->publishSnapshot(
+            return $this->publishFile(
                 $staged,
+                $options,
                 $targetDir,
-                $storedFilename,
+                $relativeDir,
+                $token,
                 $allowExistingIdentical,
-            );
-
-            return new UploadedFile(
-                storedFilename: $storedFilename,
-                storedPath: $storedPath,
-                storedRelativePath: $storedRelativePath,
-                mimeType: $mime->value(),
-                sizeBytes: $size,
             );
         } finally {
             $this->staging->discard($staged);
+        }
+    }
+
+    /**
+     * Validates and publishes an already assembled target-local chunk payload without copying it.
+     *
+     * @internal ChunkUploadService only.
+     */
+    public function completeFilePart(
+        string $partPath,
+        string $originalFilename,
+        FileUploadOptions $options,
+        string $publicationToken,
+    ): UploadedFile {
+        [$targetDir, $relativeDir, $token, $expectedPartPath] = $this->target(
+            $options->targetDirectory(),
+            $options->targetRelativeDirectory(),
+            $publicationToken,
+        );
+        if ($partPath !== $expectedPartPath) {
+            throw new \InvalidArgumentException('Chunk upload payload does not match its publication target.');
+        }
+
+        $staged = null;
+        try {
+            $staged = $this->staging->snapshot($partPath, $originalFilename, $options->maxBytes());
+
+            return $this->publishFile($staged, $options, $targetDir, $relativeDir, $token, true, true);
+        } finally {
+            $staged?->releaseLease();
         }
     }
 
@@ -101,11 +118,123 @@ final readonly class UploadService
         ?string $publicationToken = null,
         bool $allowExistingIdentical = false,
     ): UploadedImage {
+        [$targetDir, $relativeDir, $token, $partPath] = $this->target(
+            $options->targetDirectory(),
+            $options->targetRelativeDirectory(),
+            $publicationToken,
+        );
         $source = null;
-        $publication = null;
 
         try {
-            $source = $this->staging->stage($file, $options->maxBytes());
+            $source = $this->staging->stage($file, $options->maxBytes(), $partPath);
+
+            return $this->publishImage(
+                $source,
+                $options,
+                $targetDir,
+                $relativeDir,
+                $token,
+                $allowExistingIdentical,
+            );
+        } finally {
+            $this->staging->discard($source);
+        }
+    }
+
+    /**
+     * Validates and publishes an already assembled target-local image chunk payload without copying it.
+     *
+     * @internal ChunkUploadService only.
+     */
+    public function completeImagePart(
+        string $partPath,
+        string $originalFilename,
+        ImageUploadOptions $options,
+        string $publicationToken,
+    ): UploadedImage {
+        [$targetDir, $relativeDir, $token, $expectedPartPath] = $this->target(
+            $options->targetDirectory(),
+            $options->targetRelativeDirectory(),
+            $publicationToken,
+        );
+        if ($partPath !== $expectedPartPath) {
+            throw new \InvalidArgumentException('Chunk upload payload does not match its publication target.');
+        }
+
+        $source = null;
+        try {
+            $source = $this->staging->snapshot($partPath, $originalFilename, $options->maxBytes());
+
+            return $this->publishImage($source, $options, $targetDir, $relativeDir, $token, true, true);
+        } finally {
+            $source?->releaseLease();
+        }
+    }
+
+    /**
+     * Resolves and creates one target leaf before upload bytes are written.
+     *
+     * @internal ChunkUploadService only.
+     * @return array{string,string,string,string}
+     */
+    public function target(
+        string $targetDirectory,
+        string $targetRelativeDirectory,
+        ?string $publicationToken = null,
+    ): array {
+        $token = $this->storage->generateFilename(null, $publicationToken);
+        $shard = $this->directories->shard($token);
+        $targetDir = $this->storage->ensureTargetDirectory(rtrim($targetDirectory . '/' . $shard, '/'));
+        $relativeDir = rtrim($targetRelativeDirectory . '/' . $shard, '/');
+
+        return [
+            $targetDir,
+            $relativeDir,
+            $token,
+            $this->storage->buildPath($targetDir, $token . '.part'),
+        ];
+    }
+
+    private function publishFile(
+        StagedUpload $staged,
+        FileUploadOptions $options,
+        string $targetDir,
+        string $relativeDir,
+        string $token,
+        bool $allowExistingIdentical,
+        bool $keepWorkPath = false,
+    ): UploadedFile {
+        $mime = $this->fileValidator->validate($staged, $options);
+        $storedFilename = $token . '.' . $this->clientExtension($staged);
+        $size = $this->storage->publishSnapshot(
+            $staged,
+            $targetDir,
+            $storedFilename,
+            $allowExistingIdentical,
+            $keepWorkPath,
+        );
+
+        return new UploadedFile(
+            storedFilename: $storedFilename,
+            storedPath: $this->storage->buildPath($targetDir, $storedFilename),
+            storedRelativePath: $this->storage->buildRelativePath($relativeDir, $storedFilename),
+            mimeType: $mime->value(),
+            sizeBytes: $size,
+        );
+    }
+
+    private function publishImage(
+        StagedUpload $source,
+        ImageUploadOptions $options,
+        string $targetDir,
+        string $relativeDir,
+        string $token,
+        bool $allowExistingIdentical,
+        bool $keepWorkPath = false,
+    ): UploadedImage {
+        $publication = $source;
+
+        try {
             $validated = $this->imageValidator->validate($source, $options);
             $mime = $validated->mimeType();
             $decoded = $validated->decodedImage();
@@ -116,55 +245,37 @@ final readonly class UploadService
                 throw new UploadImageProcessingException('Image format is not supported.');
             }
 
-            $extension = $format->extension();
-            $publication = $source;
             $finalDecoded = $decoded;
-
             if ($options->reencode()) {
                 try {
                     $encoded = $this->imageEncoder->encode($decoded, $format, ImageQuality::fromInt(85));
                 } catch (ImageException $exception) {
-                    throw new UploadImageProcessingException(
-                        'Uploaded image cannot be processed.',
-                        previous: $exception,
-                    );
+                    throw new UploadImageProcessingException('Uploaded image cannot be processed.', previous: $exception);
                 }
 
                 $publication = $this->staging->stageBytes(
                     $encoded->contents(),
-                    'image.' . $extension,
+                    'image.' . $format->extension(),
                     $options->maxBytes(),
+                    $this->storage->buildPath($targetDir, $token . '.encoded.part'),
                 );
-                $finalDecoded = $this->imageValidator->validateGenerated(
-                    $publication,
-                    $format,
-                    $decoded,
-                );
+                $finalDecoded = $this->imageValidator->validateGenerated($publication, $format, $decoded);
             }
 
-            $storedFilename = $this->storage->generateFilename($extension, $publicationToken);
-            $shard = $this->directories->shard(pathinfo($storedFilename, PATHINFO_FILENAME));
-            $targetDir = $this->storage->ensureTargetDirectory(
-                rtrim($options->targetDirectory() . '/' . $shard, '/'),
-            );
-            $storedPath = $this->storage->buildPath($targetDir, $storedFilename);
-            $storedRelativePath = $this->storage->buildRelativePath(
-                rtrim($options->targetRelativeDirectory() . '/' . $shard, '/'),
-                $storedFilename,
-            );
+            $storedFilename = $token . '.' . $format->extension();
             $size = $this->storage->publishSnapshot(
                 $publication,
                 $targetDir,
                 $storedFilename,
                 $allowExistingIdentical,
+                $keepWorkPath,
             );
-
             $dimensions = $finalDecoded->dimensions();
 
             return new UploadedImage(
                 storedFilename: $storedFilename,
-                storedPath: $storedPath,
-                storedRelativePath: $storedRelativePath,
+                storedPath: $this->storage->buildPath($targetDir, $storedFilename),
+                storedRelativePath: $this->storage->buildRelativePath($relativeDir, $storedFilename),
                 mimeType: $mime->value(),
                 sizeBytes: $size,
                 width: $dimensions->width,
@@ -174,8 +285,6 @@ final readonly class UploadService
             if ($publication !== $source) {
                 $this->staging->discard($publication);
             }
-
-            $this->staging->discard($source);
         }
     }
 

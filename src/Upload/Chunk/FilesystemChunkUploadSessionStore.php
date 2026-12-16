@@ -20,7 +20,9 @@ use Lemonade\Framework\Filesystem\Filesystem;
 use Lemonade\Framework\Upload\Exception\ChunkUploadQuotaExceededException;
 use Lemonade\Framework\Upload\Exception\UploadException;
 use Lemonade\Framework\Upload\Exception\UploadStorageException;
+use Lemonade\Framework\Upload\Exception\UploadValidationException;
 use Lemonade\Framework\Upload\UploadPathPolicy;
+use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 
 use function clearstatcache;
@@ -99,9 +101,29 @@ final readonly class FilesystemChunkUploadSessionStore
      */
     public function create(ChunkUploadSession $session): void
     {
-        [$initializingDirectory, $sessionLock] = $this->prepareSession($session);
+        $payloadPath = $this->pathPolicy->resolveWorkStoragePath($session->payloadStoragePath());
+        $payloadHandle = @fopen($payloadPath, 'x+b');
+        if ($payloadHandle === false) {
+            throw new UploadStorageException('Chunk upload payload cannot be created.');
+        }
+        if (!@chmod($payloadPath, 0600)) {
+            @fclose($payloadHandle);
+            @unlink($payloadPath);
+
+            throw new UploadStorageException('Chunk upload payload permissions cannot be restricted.');
+        }
+
+        $initializingDirectory = null;
+        $sessionLock = null;
+        $published = false;
 
         try {
+            [$initializingDirectory, $sessionLock] = $this->prepareSession($session);
+            if (!@fflush($payloadHandle) || (function_exists('fsync') && !@fsync($payloadHandle))) {
+                throw new UploadStorageException('Chunk upload payload cannot be synchronized.');
+            }
+            @fclose($payloadHandle);
+
             $this->withQuotaLock(function () use ($session, $initializingDirectory): void {
                 $usage = $this->quotaUsage();
 
@@ -122,15 +144,25 @@ final readonly class FilesystemChunkUploadSessionStore
 
                 $this->publishPreparedSession($session, $initializingDirectory);
             });
+            $published = true;
 
             if ($this->afterSessionPublished instanceof Closure) {
                 ($this->afterSessionPublished)($session);
             }
         } finally {
-            @flock($sessionLock, LOCK_UN);
-            @fclose($sessionLock);
+            if (is_resource($payloadHandle)) {
+                @fclose($payloadHandle);
+            }
+            if (is_resource($sessionLock)) {
+                @flock($sessionLock, LOCK_UN);
+                @fclose($sessionLock);
+            }
 
-            if (is_dir($initializingDirectory) && !is_link($initializingDirectory)) {
+            if (!$published && is_file($payloadPath) && !is_link($payloadPath)) {
+                @unlink($payloadPath);
+            }
+
+            if (is_string($initializingDirectory) && is_dir($initializingDirectory) && !is_link($initializingDirectory)) {
                 try {
                     $this->filesystem->delete($initializingDirectory);
                 } catch (\Throwable) {
@@ -176,7 +208,9 @@ final readonly class FilesystemChunkUploadSessionStore
      */
     private function lockSession(string $uploadId, callable $callback, bool $blocking): mixed
     {
-        $this->prepareRoot();
+        if (!is_dir($this->root) || is_link($this->root)) {
+            return null;
+        }
         $directory = $this->sessionDirectory($uploadId);
 
         if (!is_dir($directory) || is_link($directory)) {
@@ -258,10 +292,13 @@ final readonly class FilesystemChunkUploadSessionStore
                 currentOffset: $this->intValue($decoded, 'current_offset'),
                 createdAt: $this->intValue($decoded, 'created_at'),
                 expiresAt: $this->intValue($decoded, 'expires_at'),
-                publicationToken: $this->stringValue($decoded, 'publication_token'),
+                payloadStoragePath: $this->stringValue($decoded, 'payload_storage_path'),
                 context: $this->contextValue($decoded),
                 chunkCount: $this->intValue($decoded, 'chunk_count'),
                 maxChunks: $this->intValue($decoded, 'max_chunks'),
+                lastChunkSize: $this->intValue($decoded, 'last_chunk_size'),
+                lastChunkSha256: $this->nullableStringValue($decoded, 'last_chunk_sha256'),
+                completion: $this->completionValue($decoded),
             );
         } catch (\Throwable $exception) {
             throw new UploadStorageException('Chunk upload metadata is invalid.', previous: $exception);
@@ -299,7 +336,49 @@ final readonly class FilesystemChunkUploadSessionStore
      */
     public function payloadPath(string $uploadId): string
     {
-        return $this->sessionDirectory($uploadId) . DIRECTORY_SEPARATOR . 'payload.part';
+        $session = $this->load($uploadId);
+        if (!$session instanceof ChunkUploadSession) {
+            throw new UploadStorageException('Chunk upload session does not exist.');
+        }
+
+        try {
+            return $this->pathPolicy->resolveWorkStoragePath($session->payloadStoragePath());
+        } catch (\InvalidArgumentException $exception) {
+            throw new UploadStorageException('Chunk upload payload path is unsafe.', previous: $exception);
+        }
+    }
+
+    /**
+     * Discards bytes that reached durable storage before a crashed request could publish its higher offset.
+     *
+     * @internal ChunkUploadService calls this while holding the session lock.
+     */
+    public function restoreConfirmedPayload(ChunkUploadSession $session): void
+    {
+        $path = $this->payloadPath($session->uploadId());
+        if (!is_file($path) || is_link($path)) {
+            throw new UploadStorageException('Chunk upload payload path is unsafe.');
+        }
+
+        $handle = @fopen($path, 'r+b');
+        if ($handle === false) {
+            throw new UploadStorageException('Chunk upload payload cannot be restored.');
+        }
+
+        try {
+            $stat = fstat($handle);
+            if ($stat === false || $stat['size'] < $session->currentOffset()) {
+                throw new UploadStorageException('Chunk upload payload is shorter than its confirmed offset.');
+            }
+            if (!ftruncate($handle, $session->currentOffset())) {
+                throw new UploadStorageException('Chunk upload payload cannot be restored.');
+            }
+            if (!fflush($handle) || (function_exists('fsync') && !fsync($handle))) {
+                throw new UploadStorageException('Chunk upload payload recovery cannot be synchronized.');
+            }
+        } finally {
+            @fclose($handle);
+        }
     }
 
     /**
@@ -307,7 +386,7 @@ final readonly class FilesystemChunkUploadSessionStore
      *
      * A write or metadata failure truncates the payload back to its original size before the error escapes.
      */
-    public function append(ChunkUploadSession $session, string $chunk): ChunkUploadSession
+    public function append(ChunkUploadSession $session, StreamInterface $body, int $chunkBytes = ChunkUploadConfig::DEFAULT_CHUNK_BYTES): ChunkUploadSession
     {
         $path = $this->payloadPath($session->uploadId());
         $originalSize = $this->payloadSize($session->uploadId());
@@ -333,27 +412,58 @@ final readonly class FilesystemChunkUploadSessionStore
             }
 
             $written = 0;
-            $length = strlen($chunk);
+            $hash = hash_init('sha256');
+            $remainingUpload = min(
+                $chunkBytes,
+                $session->declaredSize() - $session->currentOffset(),
+                $session->maxBytes() - $session->currentOffset(),
+            );
 
-            while ($written < $length) {
-                $result = fwrite($handle, substr($chunk, $written));
+            while (true) {
+                $remaining = $remainingUpload - $written;
+                $readBytes = min(8192, $remaining + 1);
+                $part = $body->read($readBytes);
+                if ($part === '') {
+                    if ($body->eof()) {
+                        break;
+                    }
 
-                if ($result === false || $result === 0) {
-                    throw new RuntimeException('Chunk upload payload cannot be written.');
+                    throw new UploadValidationException('Chunk upload stream is incomplete.');
+                }
+                if (strlen($part) > $remaining) {
+                    throw new UploadValidationException('Chunk upload exceeds its permitted size.');
                 }
 
-                $written += $result;
+                $offset = 0;
+                $length = strlen($part);
+                while ($offset < $length) {
+                    $result = fwrite($handle, substr($part, $offset));
+                    if ($result === false || $result === 0) {
+                        throw new RuntimeException('Chunk upload payload cannot be written.');
+                    }
+                    $offset += $result;
+                }
+
+                hash_update($hash, $part);
+                $written += $length;
+            }
+
+            if ($written === 0) {
+                throw new UploadValidationException('Chunk upload payload cannot be empty.');
             }
 
             if (!fflush($handle)) {
                 throw new RuntimeException('Chunk upload payload cannot be flushed.');
             }
+            if (function_exists('fsync') && !fsync($handle)) {
+                throw new RuntimeException('Chunk upload payload cannot be synchronized.');
+            }
 
-            if ($this->payloadSize($session->uploadId()) !== $originalSize + $length) {
+            if ($this->payloadSize($session->uploadId()) !== $originalSize + $written) {
                 throw new RuntimeException('Chunk upload payload size is invalid after append.');
             }
 
-            $updated = $session->withAppendedChunk($originalSize + $length);
+            $updated = $session->withAppendedChunk($originalSize + $written, hash_final($hash));
             $this->writeSession($updated);
 
             return $updated;
@@ -364,13 +474,40 @@ final readonly class FilesystemChunkUploadSessionStore
                     previous: $exception,
                 );
             }
+            if (!fflush($handle) || (function_exists('fsync') && !fsync($handle))) {
+                throw new UploadStorageException(
+                    'Chunk upload payload rollback cannot be synchronized.',
+                    previous: $exception,
+                );
+            }
 
-            throw $exception instanceof UploadStorageException
+            throw $exception instanceof UploadStorageException || $exception instanceof UploadValidationException
                 ? $exception
                 : new UploadStorageException('Chunk upload payload cannot be appended.', previous: $exception);
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * Persists a new session snapshot while its caller holds the session lock.
+     */
+    public function save(ChunkUploadSession $session): void
+    {
+        $this->writeSession($session);
+    }
+
+    /**
+     * Removes only the target-local work name after its final hardlink and receipt are durable.
+     */
+    public function discardPayload(ChunkUploadSession $session): void
+    {
+        $path = $this->pathPolicy->resolveWorkStoragePath($session->payloadStoragePath());
+        if (!is_file($path) || is_link($path)) {
+            return;
+        }
+
+        @unlink($path);
     }
 
     /**
@@ -380,12 +517,17 @@ final readonly class FilesystemChunkUploadSessionStore
      */
     public function remove(string $uploadId): void
     {
-        $retired = $this->withQuotaLock(function () use ($uploadId): ?string {
+        $retired = $this->withQuotaLock(function () use ($uploadId): ?array {
             $directory = $this->sessionDirectory($uploadId);
 
             if (!is_dir($directory) || is_link($directory)) {
                 return null;
             }
+
+            $session = $this->load($uploadId);
+            $payloadPath = $session instanceof ChunkUploadSession
+                ? $this->pathPolicy->resolveWorkStoragePath($session->payloadStoragePath())
+                : null;
 
             $retiredRoot = $this->retiredRoot();
             $this->ensurePrivateDirectory($retiredRoot);
@@ -402,17 +544,23 @@ final readonly class FilesystemChunkUploadSessionStore
             $target = $retiredRoot . DIRECTORY_SEPARATOR . $uploadId . '-' . $suffix;
             ($this->atomicMove)($directory, $target);
 
-            return $target;
+            return [$target, $payloadPath];
         });
 
-        if (!is_string($retired)) {
+        if (!is_array($retired)) {
             return;
         }
 
+        [$retiredDirectory, $payloadPath] = $retired;
+
+        if (is_string($payloadPath) && is_file($payloadPath) && !is_link($payloadPath)) {
+            @unlink($payloadPath);
+        }
+
         try {
-            $this->filesystem->delete($retired);
+            $this->filesystem->delete($retiredDirectory);
         } catch (\Throwable) {
-            // The atomic retirement is authoritative; opportunistic cleanup reclaims remaining bytes later.
+            // The atomic retirement is authoritative; scheduled cleanup reclaims remaining bytes later.
         }
     }
 
@@ -423,8 +571,6 @@ final readonly class FilesystemChunkUploadSessionStore
      */
     public function uploadIds(): iterable
     {
-        $this->prepareRoot();
-
         if (!is_dir($this->root)) {
             return [];
         }
@@ -451,20 +597,15 @@ final readonly class FilesystemChunkUploadSessionStore
     }
 
     /**
-     * Best-effort removes a bounded number of retired or interrupted-initialization directories.
+     * Best-effort removes all retired or stale interrupted-initialization directories during explicit cleanup.
      */
     public function cleanupRetired(): int
     {
-        $this->prepareRoot();
-        $budget = $this->config->cleanupBatchSize();
-        $retired = $this->cleanupRetiredDirectories($budget);
-        $remaining = max(0, $budget - $retired['examined']);
-
-        if ($remaining === 0) {
-            return $retired['removed'];
+        if (!is_dir($this->root) || is_link($this->root)) {
+            return 0;
         }
-
-        $initializing = $this->cleanupInitializingDirectories($remaining);
+        $retired = $this->cleanupRetiredDirectories();
+        $initializing = $this->cleanupInitializingDirectories();
 
         return $retired['removed'] + $initializing['removed'];
     }
@@ -472,7 +613,7 @@ final readonly class FilesystemChunkUploadSessionStore
     /**
      * @return array{removed: int, examined: int}
      */
-    private function cleanupRetiredDirectories(int $budget): array
+    private function cleanupRetiredDirectories(): array
     {
         $root = $this->retiredRoot();
 
@@ -484,10 +625,7 @@ final readonly class FilesystemChunkUploadSessionStore
         $examined = 0;
 
         foreach ($this->filesystem->tree($root, false) as $entry) {
-            if (++$examined > $budget) {
-                --$examined;
-                break;
-            }
+            ++$examined;
 
             if (!$entry->isDir() || $entry->isLink()) {
                 continue;
@@ -507,7 +645,7 @@ final readonly class FilesystemChunkUploadSessionStore
     /**
      * @return array{removed: int, examined: int}
      */
-    private function cleanupInitializingDirectories(int $budget): array
+    private function cleanupInitializingDirectories(): array
     {
         $root = $this->initializingRoot();
 
@@ -520,10 +658,7 @@ final readonly class FilesystemChunkUploadSessionStore
         $cutoff = time() - $this->config->ttlSeconds();
 
         foreach ($this->filesystem->tree($root, false) as $entry) {
-            if (++$examined > $budget) {
-                --$examined;
-                break;
-            }
+            ++$examined;
 
             $directory = $entry->getPathname();
 
@@ -601,14 +736,56 @@ final readonly class FilesystemChunkUploadSessionStore
                 'created_at' => $session->createdAt(),
                 'expires_at' => $session->expiresAt(),
                 'context' => $session->context(),
-                'publication_token' => $session->publicationToken(),
+                'payload_storage_path' => $session->payloadStoragePath(),
+                'last_chunk_size' => $session->lastChunkSize(),
+                'last_chunk_sha256' => $session->lastChunkSha256(),
+                'completion' => $session->completion() === null ? null : [
+                    'storage_path' => $session->completion()->storagePath(),
+                    'mime_type' => $session->completion()->mimeType(),
+                    'size_bytes' => $session->completion()->sizeBytes(),
+                    'width' => $session->completion()->width(),
+                    'height' => $session->completion()->height(),
+                    'confirmed_at' => $session->completion()->confirmedAt(),
+                ],
             ], JSON_THROW_ON_ERROR);
 
             if (strlen($json) > $this->config->maxContextBytes() + 4096) {
                 throw new RuntimeException('Chunk upload metadata exceeds its safe size limit.');
             }
 
-            $this->filesystem->write($temporary, $json, 0600);
+            if (is_link($temporary)) {
+                throw new RuntimeException('Chunk upload metadata temporary path is unsafe.');
+            }
+            if (is_file($temporary)) {
+                @unlink($temporary);
+            }
+
+            $handle = @fopen($temporary, 'x+b');
+            if ($handle === false || !@chmod($temporary, 0600)) {
+                if (is_resource($handle)) {
+                    @fclose($handle);
+                }
+
+                throw new RuntimeException('Chunk upload metadata temporary cannot be created.');
+            }
+
+            try {
+                $offset = 0;
+                $length = strlen($json);
+                while ($offset < $length) {
+                    $written = fwrite($handle, substr($json, $offset));
+                    if ($written === false || $written === 0) {
+                        throw new RuntimeException('Chunk upload metadata cannot be written.');
+                    }
+                    $offset += $written;
+                }
+                if (!fflush($handle) || (function_exists('fsync') && !fsync($handle))) {
+                    throw new RuntimeException('Chunk upload metadata cannot be synchronized.');
+                }
+            } finally {
+                @fclose($handle);
+            }
+
             $this->filesystem->move($temporary, $path);
         } catch (\Throwable $exception) {
             $this->filesystem->delete($temporary);
@@ -716,6 +893,10 @@ final readonly class FilesystemChunkUploadSessionStore
 
             if (!$session instanceof ChunkUploadSession) {
                 throw new UploadStorageException('Chunk upload quota cannot classify an active session.');
+            }
+
+            if ($session->completion()?->confirmedAt() !== null) {
+                continue;
             }
 
             ++$sessions;
@@ -843,6 +1024,55 @@ final readonly class FilesystemChunkUploadSessionStore
         }
 
         return $value;
+    }
+
+    /**
+     * @param array<mixed,mixed> $data
+     */
+    private function nullableIntValue(array $data, string $key): ?int
+    {
+        $value = $data[$key] ?? null;
+        if ($value !== null && !is_int($value)) {
+            throw new RuntimeException('Metadata value is not a nullable integer.');
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param array<mixed,mixed> $data
+     */
+    private function nullableStringValue(array $data, string $key): ?string
+    {
+        $value = $data[$key] ?? null;
+        if ($value !== null && !is_string($value)) {
+            throw new RuntimeException('Metadata value is not a nullable string.');
+        }
+
+        return $value;
+    }
+
+    /**
+     * @param array<mixed,mixed> $data
+     */
+    private function completionValue(array $data): ?ChunkUploadCompletion
+    {
+        $completion = $data['completion'] ?? null;
+        if ($completion === null) {
+            return null;
+        }
+        if (!is_array($completion)) {
+            throw new RuntimeException('Chunk upload completion metadata is invalid.');
+        }
+
+        return new ChunkUploadCompletion(
+            storagePath: $this->stringValue($completion, 'storage_path'),
+            mimeType: $this->stringValue($completion, 'mime_type'),
+            sizeBytes: $this->intValue($completion, 'size_bytes'),
+            width: $this->nullableIntValue($completion, 'width'),
+            height: $this->nullableIntValue($completion, 'height'),
+            confirmedAt: $this->nullableIntValue($completion, 'confirmed_at'),
+        );
     }
 
     /**

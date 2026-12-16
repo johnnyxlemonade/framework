@@ -16,7 +16,6 @@ use Lemonade\Framework\Filesystem\Manager\FileManager;
 use Lemonade\Framework\Filesystem\Manager\LockManager;
 use Lemonade\Framework\Localization\TranslatorInterface;
 use Lemonade\Framework\Upload\Exception\UploadStorageException;
-use Lemonade\Framework\Upload\Staging\StagedUpload;
 use Lemonade\Framework\Upload\Staging\UploadStaging;
 use Lemonade\Framework\Upload\Storage\UploadStorage;
 use Lemonade\Framework\Upload\UploadPathPolicy;
@@ -57,16 +56,14 @@ final class UploadStoragePublicationTest extends TestCase
 
     public function testPublishesOnlyCompleteSnapshotBytesAndRemovesPublicationTemporaryFile(): void
     {
-        $snapshot = $this->staging->stageBytes('complete bytes', 'note.txt', 1024);
         $storage = $this->storage(new FileManager());
         $storage->ensureTargetDirectory($this->targetDirectory);
-        $publicationDirectory = $this->targetDirectory . '/.lemonade-publication';
-        mkdir($publicationDirectory, 0755);
-
-        if (DIRECTORY_SEPARATOR !== '\\') {
-            chmod($publicationDirectory, 0755);
-        }
-
+        $snapshot = $this->staging->stageBytes(
+            'complete bytes',
+            'note.txt',
+            1024,
+            $this->targetDirectory . '/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.part',
+        );
         $size = $storage->publishSnapshot(
             $snapshot,
             $this->targetDirectory,
@@ -76,15 +73,29 @@ final class UploadStoragePublicationTest extends TestCase
         self::assertSame(14, $size);
         self::assertSame('complete bytes', file_get_contents($this->targetDirectory . '/published.txt'));
         self::assertSame([], $this->publicationTemporaryFiles());
+        self::assertDirectoryDoesNotExist($this->targetDirectory . '/.lemonade-publication');
 
         if (DIRECTORY_SEPARATOR !== '\\') {
             self::assertSame(0700, fileperms($this->targetDirectory) & 0777);
-            self::assertSame(
-                0755,
-                fileperms($publicationDirectory) & 0777,
-            );
-            self::assertSame(0600, fileperms($this->targetDirectory . '/published.txt') & 0777);
+            self::assertSame(0400, fileperms($this->targetDirectory . '/published.txt') & 0777);
         }
+    }
+
+    public function testPublishesTargetLocalPartWithoutCopyOrPublicationDirectory(): void
+    {
+        $files = $this->createMock(FileManagerInterface::class);
+        $files->expects(self::never())->method('hash');
+        $storage = $this->storage($files);
+        $storage->ensureTargetDirectory($this->targetDirectory);
+        $part = $this->targetDirectory . '/ffffffffffffffffffffffffffffffff.part';
+        $snapshot = $this->staging->stageBytes('complete bytes', 'note.txt', 1024, $part);
+        $inode = fileinode($part);
+
+        $storage->publishSnapshot($snapshot, $this->targetDirectory, 'token.txt');
+
+        self::assertFileDoesNotExist($part);
+        self::assertFileDoesNotExist($this->targetDirectory . '/.lemonade-publication');
+        self::assertSame($inode, fileinode($this->targetDirectory . '/token.txt'));
     }
 
     public function testPreservesExistingUploadDirectoryPermissions(): void
@@ -104,9 +115,14 @@ final class UploadStoragePublicationTest extends TestCase
 
     public function testConcurrentNameCollisionNeverOverwritesTheFile(): void
     {
-        $snapshot = $this->staging->stageBytes('new bytes', 'note.txt', 1024);
         $storage = $this->storage(new FileManager());
         $storage->ensureTargetDirectory($this->targetDirectory);
+        $snapshot = $this->staging->stageBytes(
+            'new bytes',
+            'note.txt',
+            1024,
+            $this->targetDirectory . '/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part',
+        );
         $target = $this->targetDirectory . '/collision.txt';
         file_put_contents($target, 'existing bytes');
 
@@ -124,9 +140,8 @@ final class UploadStoragePublicationTest extends TestCase
         }
     }
 
-    public function testFailureAfterAtomicPublicationRollsBackTheNewTarget(): void
+    public function testPublicationRemainsValidWhenWorkNameWasAlreadyRemoved(): void
     {
-        $snapshot = $this->staging->stageBytes('rollback bytes', 'note.txt', 1024);
         $storage = $this->storage(
             new FileManager(),
             static function (string $source, string $target): bool {
@@ -140,25 +155,33 @@ final class UploadStoragePublicationTest extends TestCase
             },
         );
         $storage->ensureTargetDirectory($this->targetDirectory);
+        $snapshot = $this->staging->stageBytes(
+            'rollback bytes',
+            'note.txt',
+            1024,
+            $this->targetDirectory . '/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.part',
+        );
         $target = $this->targetDirectory . '/rollback.txt';
 
-        $this->expectException(UploadStorageException::class);
+        $storage->publishSnapshot(
+            $snapshot,
+            $this->targetDirectory,
+            'rollback.txt',
+        );
 
-        try {
-            $storage->publishSnapshot(
-                $snapshot,
-                $this->targetDirectory,
-                'rollback.txt',
-            );
-        } finally {
-            self::assertFileDoesNotExist($target);
-            self::assertSame([], $this->publicationTemporaryFiles());
-        }
+        self::assertSame('rollback bytes', file_get_contents($target));
+        self::assertSame([], $this->publicationTemporaryFiles());
     }
 
     public function testChangedSnapshotCannotBePublished(): void
     {
-        $snapshot = $this->staging->stageBytes('validated bytes', 'note.txt', 1024);
+        $this->storage(new FileManager())->ensureTargetDirectory($this->targetDirectory);
+        $snapshot = $this->staging->stageBytes(
+            'validated bytes',
+            'note.txt',
+            1024,
+            $this->targetDirectory . '/cccccccccccccccccccccccccccccccc.part',
+        );
         chmod($snapshot->path(), 0600);
         file_put_contents($snapshot->path(), 'replacement');
         $storage = $this->storage(new FileManager());
@@ -181,12 +204,17 @@ final class UploadStoragePublicationTest extends TestCase
 
     public function testUnsupportedHardLinksFailClosedWithoutFallbackOrTarget(): void
     {
-        $snapshot = $this->staging->stageBytes('safe bytes', 'note.txt', 1024);
         $storage = $this->storage(
             new FileManager(),
             static fn(string $source, string $target): bool => false,
         );
         $storage->ensureTargetDirectory($this->targetDirectory);
+        $snapshot = $this->staging->stageBytes(
+            'safe bytes',
+            'note.txt',
+            1024,
+            $this->targetDirectory . '/dddddddddddddddddddddddddddddddd.part',
+        );
         $target = $this->targetDirectory . '/unsupported.txt';
 
         $this->expectException(UploadStorageException::class);

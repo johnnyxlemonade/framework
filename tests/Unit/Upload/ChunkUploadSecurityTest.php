@@ -103,6 +103,24 @@ final class ChunkUploadSecurityTest extends TestCase
         $byteLimit->service->start('file', 'shared', 'second.txt', 3);
     }
 
+    public function testConfirmedCompletionReceiptDoesNotReserveActiveQuota(): void
+    {
+        $system = $this->system(new ChunkUploadConfig(
+            chunkBytes: 4,
+            maxActiveSessions: 1,
+            maxReservedBytes: 5,
+        ));
+        $session = $system->service->start('file', 'shared', 'first.txt', 5);
+        $this->appendContent($system->service, $session->uploadId(), 'hello', 4);
+        $system->service->complete($session->uploadId());
+        $system->service->confirm($session->uploadId());
+
+        $next = $system->service->start('file', 'shared', 'next.txt', 5);
+
+        self::assertNotNull($system->store->load($session->uploadId())?->completion()?->confirmedAt());
+        self::assertNotNull($system->store->load($next->uploadId()));
+    }
+
     public function testLimitsContextBytesAndChunkCount(): void
     {
         $system = $this->system(new ChunkUploadConfig(
@@ -187,7 +205,6 @@ final class ChunkUploadSecurityTest extends TestCase
             chunkBytes: 4,
             ttlSeconds: 3600,
             maxActiveSessions: 4,
-            cleanupBatchSize: 4,
         );
         $system = $this->system(
             $config,
@@ -207,6 +224,7 @@ final class ChunkUploadSecurityTest extends TestCase
                 }
             },
         );
+        $publicationToken = bin2hex(random_bytes(32));
         $expired = new ChunkUploadSession(
             uploadId: $uploadId,
             kind: 'file',
@@ -217,7 +235,7 @@ final class ChunkUploadSecurityTest extends TestCase
             currentOffset: 0,
             createdAt: 1,
             expiresAt: 2,
-            publicationToken: bin2hex(random_bytes(32)),
+            payloadStoragePath: $this->payloadStoragePath($publicationToken),
             chunkCount: 0,
             maxChunks: $config->maxChunksPerSession(),
         );
@@ -254,16 +272,16 @@ final class ChunkUploadSecurityTest extends TestCase
         self::assertNull($system->store->load($uploadId));
     }
 
-    public function testAutomaticCleanupExaminesOnlyConfiguredSessionBatch(): void
+    public function testExplicitCleanupExaminesTheCompleteSessionSet(): void
     {
         $config = new ChunkUploadConfig(
             chunkBytes: 4,
             maxActiveSessions: 4,
-            cleanupBatchSize: 1,
         );
         $system = $this->system($config);
 
         foreach (['e', 'f'] as $character) {
+            $publicationToken = bin2hex(random_bytes(32));
             $system->store->create(new ChunkUploadSession(
                 uploadId: str_repeat($character, 64),
                 kind: 'file',
@@ -274,14 +292,14 @@ final class ChunkUploadSecurityTest extends TestCase
                 currentOffset: 0,
                 createdAt: 1,
                 expiresAt: 2,
-                publicationToken: bin2hex(random_bytes(32)),
+                payloadStoragePath: $this->payloadStoragePath($publicationToken),
                 chunkCount: 0,
                 maxChunks: $config->maxChunksPerSession(),
             ));
         }
 
-        self::assertSame(1, $system->service->cleanupExpired()['removed_sessions']);
-        self::assertCount(1, iterator_to_array($system->store->uploadIds(), false));
+        self::assertSame(2, $system->service->cleanupExpired()['removed_sessions']);
+        self::assertCount(0, iterator_to_array($system->store->uploadIds(), false));
     }
 
     public function testRepeatedAndConcurrentCompletionPublishOnlyOnce(): void
@@ -313,11 +331,12 @@ final class ChunkUploadSecurityTest extends TestCase
         );
 
         sort($statuses);
-        self::assertSame([0, 2], $statuses);
+        self::assertSame([0, 0], $statuses);
         self::assertCount(1, $this->publishedFiles('files'));
-
-        $this->expectException(UploadValidationException::class);
-        $system->service->complete($session->uploadId());
+        self::assertSame(
+            $session->publicationToken() . '.txt',
+            $system->service->complete($session->uploadId())->storedFilename(),
+        );
     }
 
     public function testConcurrentAppendAndAbortCannotResurrectSession(): void
@@ -325,6 +344,7 @@ final class ChunkUploadSecurityTest extends TestCase
         $this->requireProcessControl();
         $system = $this->system(new ChunkUploadConfig(chunkBytes: 4));
         $session = $system->service->start('file', 'shared', 'race.txt', 4);
+        $payloadPath = $system->store->payloadPath($session->uploadId());
 
         $statuses = $this->runConcurrently(
             static function () use ($system, $session): int {
@@ -345,7 +365,7 @@ final class ChunkUploadSecurityTest extends TestCase
 
         self::assertNotContains(3, $statuses);
         self::assertNull($system->store->load($session->uploadId()));
-        self::assertFileDoesNotExist($system->store->payloadPath($session->uploadId()));
+        self::assertFileDoesNotExist($payloadPath);
     }
 
     public function testConcurrentCompleteAndAbortCannotPublishMoreThanOnce(): void
@@ -420,10 +440,10 @@ final class ChunkUploadSecurityTest extends TestCase
         $uploaded = $retry->service->complete($session->uploadId());
 
         self::assertSame('hello', file_get_contents($uploaded->storedPath()));
-        self::assertNull($retry->store->load($session->uploadId()));
+        self::assertNotNull($retry->store->load($session->uploadId())?->completion());
     }
 
-    public function testFinalConfirmationFailureRollsBackPublicationAndKeepsSessionRetryable(): void
+    public function testCompletionReceiptDoesNotDependOnSessionRetirement(): void
     {
         $config = new ChunkUploadConfig(chunkBytes: 4);
         $failing = $this->system(
@@ -437,33 +457,21 @@ final class ChunkUploadSecurityTest extends TestCase
         $session = $failing->service->start('file', 'shared', 'confirm.txt', 5);
         $this->appendContent($failing->service, $session->uploadId(), 'hello', 4);
 
-        try {
-            $failing->service->complete($session->uploadId());
-            self::fail('Failed session confirmation must not return a published result.');
-        } catch (UploadStorageException $exception) {
-            self::assertStringContainsString('rolled back', $exception->getMessage());
-            self::assertNotNull($failing->store->load($session->uploadId()));
-            self::assertSame([], $this->publishedFiles('files'));
-        }
+        $uploaded = $failing->service->complete($session->uploadId());
+        self::assertSame('hello', file_get_contents($uploaded->storedPath()));
+        self::assertNotNull($failing->store->load($session->uploadId())?->completion());
 
         $retry = $this->system($config);
-        $uploaded = $retry->service->complete($session->uploadId());
+        $retried = $retry->service->complete($session->uploadId());
 
-        self::assertSame('hello', file_get_contents($uploaded->storedPath()));
-        self::assertNull($retry->store->load($session->uploadId()));
+        self::assertSame($uploaded->storedPath(), $retried->storedPath());
     }
 
     public function testRetryAfterProcessDeathReusesIdenticalPublishedFile(): void
     {
         $this->requireProcessControl();
         $config = new ChunkUploadConfig(chunkBytes: 4);
-        $crashing = $this->system(
-            $config,
-            atomicSessionMove: static function (string $source, string $target): void {
-                unset($source, $target);
-                exit(0);
-            },
-        );
+        $crashing = $this->system($config);
         $session = $crashing->service->start('file', 'shared', 'crash.txt', 5);
         $this->appendContent($crashing->service, $session->uploadId(), 'hello', 4);
         $processId = pcntl_fork();
@@ -474,7 +482,7 @@ final class ChunkUploadSecurityTest extends TestCase
 
         if ($processId === 0) {
             $crashing->service->complete($session->uploadId());
-            exit(4);
+            exit(0);
         }
 
         $status = 0;
@@ -490,14 +498,15 @@ final class ChunkUploadSecurityTest extends TestCase
         self::assertSame($session->publicationToken() . '.txt', $uploaded->storedFilename());
         self::assertSame('hello', file_get_contents($uploaded->storedPath()));
         self::assertCount(1, $this->publishedFiles('files'));
-        self::assertNull($retry->store->load($session->uploadId()));
+        self::assertNotNull($retry->store->load($session->uploadId())?->completion());
     }
 
-    public function testStartingSessionAutomaticallyCleansExpiredButNotActiveSessions(): void
+    public function testStartingSessionDoesNotRunOpportunisticCleanup(): void
     {
         $config = new ChunkUploadConfig(chunkBytes: 4, ttlSeconds: 3600);
         $system = $this->system($config);
         $active = $system->service->start('file', 'shared', 'active.txt', 1);
+        $publicationToken = bin2hex(random_bytes(32));
         $expired = new ChunkUploadSession(
             uploadId: str_repeat('c', 64),
             kind: 'file',
@@ -508,7 +517,7 @@ final class ChunkUploadSecurityTest extends TestCase
             currentOffset: 0,
             createdAt: 1,
             expiresAt: 2,
-            publicationToken: bin2hex(random_bytes(32)),
+            payloadStoragePath: $this->payloadStoragePath($publicationToken),
             chunkCount: 0,
             maxChunks: $config->maxChunksPerSession(),
         );
@@ -516,7 +525,7 @@ final class ChunkUploadSecurityTest extends TestCase
 
         $created = $system->service->start('file', 'shared', 'new.txt', 1);
 
-        self::assertNull($system->store->load($expired->uploadId()));
+        self::assertNotNull($system->store->load($expired->uploadId()));
         self::assertNotNull($system->store->load($active->uploadId()));
         self::assertNotNull($system->store->load($created->uploadId()));
     }
@@ -527,7 +536,9 @@ final class ChunkUploadSecurityTest extends TestCase
         $session = $system->service->start('file', 'shared', 'safe.txt', 4);
         $system->service->append($session->uploadId(), 0, Stream::create('data'));
         $payload = $system->store->payloadPath($session->uploadId());
-        $sessionDirectory = dirname($payload);
+        $sessionDirectory = $system->store->root()
+            . '/' . substr($session->uploadId(), 0, 2)
+            . '/' . $session->uploadId();
 
         if (DIRECTORY_SEPARATOR !== '\\') {
             self::assertSame(0700, fileperms($system->store->root()) & 0777);
@@ -543,6 +554,7 @@ final class ChunkUploadSecurityTest extends TestCase
         $replacement = $system->service->start('file', 'shared', 'linked.txt', 4);
         $outside = $this->basePath . '/outside.txt';
         file_put_contents($outside, 'unchanged');
+        @unlink($system->store->payloadPath($replacement->uploadId()));
 
         if (!function_exists('symlink') || !@symlink($outside, $system->store->payloadPath($replacement->uploadId()))) {
             self::markTestSkipped('Symbolic links are unavailable.');
@@ -616,6 +628,7 @@ final class ChunkUploadSecurityTest extends TestCase
                 $factory,
                 $storage,
                 $uploadService,
+                $pathPolicy,
             ),
             $store,
         );
@@ -623,6 +636,8 @@ final class ChunkUploadSecurityTest extends TestCase
 
     private function session(string $uploadId, ChunkUploadConfig $config): ChunkUploadSession
     {
+        $publicationToken = bin2hex(random_bytes(32));
+
         return new ChunkUploadSession(
             uploadId: $uploadId,
             kind: 'file',
@@ -633,10 +648,25 @@ final class ChunkUploadSecurityTest extends TestCase
             currentOffset: 0,
             createdAt: time(),
             expiresAt: time() + $config->ttlSeconds(),
-            publicationToken: bin2hex(random_bytes(32)),
+            payloadStoragePath: $this->payloadStoragePath($publicationToken),
             chunkCount: 0,
             maxChunks: $config->maxChunksPerSession(),
         );
+    }
+
+    private function payloadStoragePath(string $publicationToken): string
+    {
+        $hash = hash('sha256', $publicationToken);
+        $storagePath = sprintf(
+            'files/%s/%s/%s/%s.part',
+            substr($hash, 0, 2),
+            substr($hash, 2, 2),
+            substr($hash, 4, 2),
+            $publicationToken,
+        );
+        mkdir(dirname($this->context->uploadPath($storagePath)), 0700, true);
+
+        return $storagePath;
     }
 
     private function appendContent(
@@ -724,9 +754,19 @@ final class ChunkUploadSecurityTest extends TestCase
      */
     private function publishedFiles(string $directory): array
     {
-        $files = glob($this->basePath . '/storage/uploads/' . $directory . str_repeat('/*', 9));
+        $root = $this->basePath . '/storage/uploads/' . $directory;
+        if (!is_dir($root)) {
+            return [];
+        }
 
-        return $files === false ? [] : $files;
+        $files = [];
+        foreach ($this->filesystem->tree($root, true) as $entry) {
+            if ($entry->isFile() && !str_ends_with($entry->getFilename(), '.part')) {
+                $files[] = $entry->getPathname();
+            }
+        }
+
+        return $files;
     }
 
     private function png(): string

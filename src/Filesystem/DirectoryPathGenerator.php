@@ -37,7 +37,7 @@ final readonly class DirectoryPathGenerator
     {
         $hash = hash('sha256', (string) $key);
         $length = strlen($hash);
-        $depth ??= 8;
+        $depth ??= 3;
         if ($depth < 1 || $depth > intdiv($length, 2)) {
             throw new InvalidArgumentException('Depth must be between 1 and 32 for SHA-256 sharding.');
         }

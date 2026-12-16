@@ -17,25 +17,27 @@ namespace Lemonade\Framework\Image;
 use Lemonade\Framework\Core\Context\ApplicationContext;
 use Lemonade\Framework\Filesystem\DirectoryPathGenerator;
 use Lemonade\Framework\Image\Value\ImageAsset;
-use Lemonade\Framework\Image\Value\ImageDimensions;
-use Lemonade\Framework\Image\Value\ImageFormat;
-use Lemonade\Framework\Image\Value\ImageOriginalReference;
 use Lemonade\Framework\Image\Value\ImageReference;
 use Lemonade\Framework\Image\Value\ImageVariantDefinition;
 use Lemonade\Framework\Image\Value\ImageVariantKey;
+use Lemonade\Framework\Upload\UploadPathPolicy;
 
 /**
  * Separates persistent private originals from disposable image variants
  */
 final readonly class ImageVariantPathResolver
 {
+    private UploadPathPolicy $uploadPaths;
+
     /**
      * Connects the application storage roots and shared directory sharding
      */
     public function __construct(
         private ApplicationContext $context,
         private DirectoryPathGenerator $directories,
+        ?UploadPathPolicy $uploadPaths = null,
     ) {
+        $this->uploadPaths = $uploadPaths ?? new UploadPathPolicy($this->context);
     }
 
     /**
@@ -43,30 +45,7 @@ final readonly class ImageVariantPathResolver
      */
     public function originalPath(ImageAsset $asset): string
     {
-        return $this->context->uploadPath($asset->original()->relativePath());
-    }
-
-    /**
-     * Creates a persistent original reference without changing its asset or source identity
-     */
-    public function originalReference(
-        string $assetId,
-        string $sourceVersion,
-        ImageFormat $format,
-        ImageDimensions $dimensions,
-    ): ImageOriginalReference {
-        return new ImageOriginalReference(
-            relativePath: sprintf(
-                'images/originals/%s%s/%s/original.%s',
-                $this->directories->shard($assetId),
-                $assetId,
-                $sourceVersion,
-                $format->extension(),
-            ),
-            sourceVersion: $sourceVersion,
-            format: $format,
-            dimensions: $dimensions,
-        );
+        return $this->uploadPaths->resolveStoragePath($asset->original()->relativePath());
     }
 
     /**

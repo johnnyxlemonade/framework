@@ -32,10 +32,6 @@ use Lemonade\Framework\Upload\ValueObject\UploadedFile;
  */
 final readonly class UploadStorage
 {
-    private const int COPY_BYTES = 8192;
-    private const int CREATE_ATTEMPTS = 10;
-    private const string TEMPORARY_DIRECTORY = '.lemonade-publication';
-
     /**
      * @var Closure(string, string): bool
      */
@@ -151,9 +147,8 @@ final readonly class UploadStorage
     /**
      * Atomically publishes a verified snapshot without exposing partial bytes or replacing an existing target.
      *
-     * A complete same-directory temporary file is linked to the final random name only after its measured size and
-     * digest match the sealed staging identity. An explicitly idempotent retry may reuse only byte-identical output;
-     * any failure after a new publication removes the new target.
+     * The sealed work file must already reside in the target directory. Publication creates one no-overwrite hardlink
+     * and then removes the work name, so normal completion does not copy payload bytes.
      *
      * @throws UploadStorageException When the snapshot changes, publication collides, or rollback-safe IO fails
      */
@@ -162,93 +157,44 @@ final readonly class UploadStorage
         string $targetDirectory,
         string $storedFilename,
         bool $allowExistingIdentical = false,
+        bool $keepWorkPath = false,
     ): int {
         $this->assertReadyTarget($targetDirectory);
 
         $storedPath = $this->buildPath($targetDirectory, $storedFilename);
-        $temporaryDirectory = $this->ensurePublicationTemporaryDirectory($targetDirectory);
-        $temporaryPath = null;
-        $sourceHandle = null;
-        $temporaryHandle = null;
-        $published = false;
+        $workPath = $upload->path();
 
         try {
+            if (dirname($workPath) !== rtrim($targetDirectory, '/\\')) {
+                throw new UploadStorageException($this->translator->get('upload.tmp_not_valid'));
+            }
+
             if (file_exists($storedPath) || is_link($storedPath)) {
                 if ($allowExistingIdentical && $this->existingFileMatchesSnapshot($storedPath, $upload)) {
+                    if (!$keepWorkPath) {
+                        $this->removeWorkPath($workPath);
+                    }
+
                     return $upload->sizeBytes();
                 }
 
                 throw new UploadStorageException($this->translator->get('upload.move_failed'));
             }
 
-            [$temporaryPath, $temporaryHandle] = $this->createPublicationFile($temporaryDirectory);
-            $sourceHandle = @fopen($upload->path(), 'rb');
-
-            if ($sourceHandle === false) {
+            if (!$upload->matchesSealedPath()) {
                 throw new UploadStorageException($this->translator->get('upload.tmp_not_valid'));
             }
 
-            $hash = hash_init('sha256');
-            $written = $this->copySnapshot(
-                $sourceHandle,
-                $temporaryHandle,
-                $hash,
-            );
-            $digest = hash_final($hash);
-
-            if ($written !== $upload->sizeBytes() || !hash_equals($upload->sha256(), $digest)) {
-                throw new UploadStorageException($this->translator->get('upload.tmp_not_valid'));
-            }
-
-            $this->flushPublication($temporaryHandle);
-            $stat = fstat($temporaryHandle);
-
-            if ($stat === false || $stat['size'] !== $written) {
+            if (!(($this->hardLink)($workPath, $storedPath))) {
                 throw new UploadStorageException($this->translator->get('upload.move_failed'));
             }
 
-            $this->close($sourceHandle, $upload->path());
-            $sourceHandle = null;
-
-            if (!(($this->hardLink)($temporaryPath, $storedPath))) {
-                throw new UploadStorageException($this->translator->get('upload.move_failed'));
+            if (!$keepWorkPath) {
+                $this->removeWorkPath($workPath);
             }
 
-            $published = true;
-
-            if (!@unlink($temporaryPath)) {
-                throw new UploadStorageException($this->translator->get('upload.move_failed'));
-            }
-
-            $temporaryPath = null;
-            $this->close($temporaryHandle, $storedPath);
-            $temporaryHandle = null;
-
-            return $written;
+            return $upload->sizeBytes();
         } catch (\Throwable $exception) {
-            $this->closeQuietly($sourceHandle);
-            $this->closeQuietly($temporaryHandle);
-            $rollbackFailure = null;
-
-            if ($published) {
-                try {
-                    $this->removePublishedPath($storedPath);
-                } catch (UploadStorageException $rollbackException) {
-                    $rollbackFailure = $rollbackException;
-                }
-            }
-
-            if ($temporaryPath !== null) {
-                $this->removeQuietly($temporaryPath);
-            }
-
-            if ($rollbackFailure instanceof UploadStorageException) {
-                throw new UploadStorageException(
-                    $this->translator->get('upload.move_failed'),
-                    previous: $rollbackFailure,
-                );
-            }
-
             if ($exception instanceof UploadStorageException) {
                 throw $exception;
             }
@@ -297,117 +243,6 @@ final readonly class UploadStorage
         }
     }
 
-    /**
-     * @return array{string, resource}
-     */
-    private function createPublicationFile(string $temporaryDirectory): array
-    {
-        $previous = null;
-
-        for ($attempt = 0; $attempt < self::CREATE_ATTEMPTS; ++$attempt) {
-            try {
-                $path = $temporaryDirectory
-                    . DIRECTORY_SEPARATOR
-                    . '.lemonade-publish-' . bin2hex(random_bytes(16)) . '.tmp';
-                $handle = @fopen($path, 'x+b');
-            } catch (\Throwable $exception) {
-                $previous = $exception;
-
-                continue;
-            }
-
-            if ($handle !== false) {
-                if (!@chmod($path, 0600)) {
-                    $this->closeQuietly($handle);
-                    $this->removeQuietly($path);
-
-                    continue;
-                }
-
-                return [$path, $handle];
-            }
-        }
-
-        throw new UploadStorageException(
-            $this->translator->get('upload.move_failed'),
-            previous: $previous,
-        );
-    }
-
-    /**
-     * @param resource $source
-     * @param resource $target
-     */
-    private function copySnapshot($source, $target, \HashContext $hash): int
-    {
-        $written = 0;
-
-        while (!feof($source)) {
-            $chunk = @fread($source, self::COPY_BYTES);
-
-            if ($chunk === false) {
-                throw new UploadStorageException($this->translator->get('upload.move_failed'));
-            }
-
-            if ($chunk === '') {
-                if (feof($source)) {
-                    break;
-                }
-
-                throw new UploadStorageException($this->translator->get('upload.move_failed'));
-            }
-
-            $this->writeAll($target, $chunk);
-            hash_update($hash, $chunk);
-            $written += strlen($chunk);
-        }
-
-        return $written;
-    }
-
-    /**
-     * @param resource $handle
-     */
-    private function writeAll($handle, string $contents): void
-    {
-        $length = strlen($contents);
-        $offset = 0;
-
-        while ($offset < $length) {
-            $written = @fwrite($handle, substr($contents, $offset));
-
-            if ($written === false || $written === 0) {
-                throw new UploadStorageException($this->translator->get('upload.move_failed'));
-            }
-
-            $offset += $written;
-        }
-    }
-
-    /**
-     * @param resource $handle
-     */
-    private function flushPublication($handle): void
-    {
-        if (!@fflush($handle)) {
-            throw new UploadStorageException($this->translator->get('upload.move_failed'));
-        }
-
-        if (function_exists('fsync') && !@fsync($handle)) {
-            throw new UploadStorageException($this->translator->get('upload.move_failed'));
-        }
-    }
-
-    /**
-     * @param resource $handle
-     */
-    private function close($handle, string $path): void
-    {
-        if (!@fclose($handle)) {
-            throw new UploadStorageException(sprintf('Upload file "%s" cannot be closed.', $path));
-        }
-    }
-
     private function existingFileMatchesSnapshot(string $storedPath, StagedUpload $upload): bool
     {
         if (!is_file($storedPath) || is_link($storedPath)) {
@@ -425,47 +260,14 @@ final readonly class UploadStorage
             && hash_equals($upload->sha256(), $hash);
     }
 
-    private function ensurePublicationTemporaryDirectory(
-        string $targetDirectory,
-    ): string {
-        $directory = $targetDirectory . DIRECTORY_SEPARATOR . self::TEMPORARY_DIRECTORY;
-
-        try {
-            $this->filesystem->create($directory, 0700);
-        } catch (\Throwable $exception) {
-            throw new UploadStorageException(
-                $this->translator->get('upload.create_target_directory_failed', ['directory' => $directory]),
-                previous: $exception,
-            );
-        }
-
-        return $directory;
-    }
-
-    /**
-     * @param resource|false|null $handle
-     */
-    private function closeQuietly($handle): void
-    {
-        if (!is_resource($handle)) {
-            return;
-        }
-
-        try {
-            @fclose($handle);
-        } catch (\Throwable) {
-        }
-    }
-
-    private function removeQuietly(string $path): void
+    private function removeWorkPath(string $path): void
     {
         if (!is_file($path) && !is_link($path)) {
             return;
         }
 
-        try {
-            @unlink($path);
-        } catch (\Throwable) {
+        if (!@unlink($path) || is_file($path) || is_link($path)) {
+            throw new UploadStorageException($this->translator->get('upload.move_failed'));
         }
     }
 

@@ -20,7 +20,7 @@ use Lemonade\Framework\Upload\Exception\UploadStorageException;
 use Lemonade\Framework\Upload\Staging\UploadStaging;
 
 /**
- * Provides the operational CLI entry point that reclaims expired sessions and orphaned upload snapshots.
+ * Provides the operational CLI entry point that reclaims expired sessions and target-local work files.
  *
  * It uses only filesystem session state, so cleanup remains available outside an HTTP request scope.
  */
@@ -50,7 +50,7 @@ final readonly class ChunkUploadCleanupCommand implements CommandInterface
      */
     public function description(): string
     {
-        return 'Remove expired chunk sessions and orphaned upload staging files.';
+        return 'Remove expired chunk sessions and orphaned target-local upload work files.';
     }
 
     /**
@@ -65,7 +65,7 @@ final readonly class ChunkUploadCleanupCommand implements CommandInterface
         try {
             $result = $this->cleanupExpired();
             $this->output->writeln(sprintf(
-                'Removed sessions: %d; released bytes: %d; retired/initializing sessions: %d; staging orphans: %d',
+                'Removed sessions: %d; released bytes: %d; retired/initializing sessions: %d; work-file orphans: %d',
                 $result['removed_sessions'],
                 $result['released_bytes'],
                 $result['removed_retired'],
@@ -95,14 +95,11 @@ final readonly class ChunkUploadCleanupCommand implements CommandInterface
         $removedSessions = 0;
         $releasedBytes = 0;
         $now = time();
-        $examined = 0;
+        $activePayloads = [];
 
         foreach ($this->store->uploadIds() as $uploadId) {
-            if (++$examined > $this->config->cleanupBatchSize()) {
-                break;
-            }
-
-            $result = $this->store->tryWithLock($uploadId, function () use ($uploadId, $now): ?int {
+            $result = $this->store->tryWithLock($uploadId, function () use ($uploadId, $now, &$activePayloads): ?int {
+                $session = null;
                 try {
                     $session = $this->store->load($uploadId);
                     $expired = $session === null || $session->isExpired($now);
@@ -111,6 +108,10 @@ final readonly class ChunkUploadCleanupCommand implements CommandInterface
                 }
 
                 if (!$expired) {
+                    if ($session instanceof ChunkUploadSession) {
+                        $activePayloads[] = $this->store->payloadPath($uploadId);
+                    }
+
                     return null;
                 }
 
@@ -127,7 +128,7 @@ final readonly class ChunkUploadCleanupCommand implements CommandInterface
         }
 
         $removedRetired = $this->store->cleanupRetired();
-        $removedStaging = $this->staging->cleanupOrphans($now);
+        $removedStaging = $this->staging->cleanupOrphans($now, $activePayloads);
 
         return [
             'removed_sessions' => $removedSessions,

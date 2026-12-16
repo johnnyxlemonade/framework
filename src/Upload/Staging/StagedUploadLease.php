@@ -37,6 +37,33 @@ final class StagedUploadLease
     }
 
     /**
+     * Verifies that the sealed pathname still identifies the locked regular inode and measured size.
+     */
+    public function matches(string $path, int $sizeBytes): bool
+    {
+        if (!is_resource($this->handle)) {
+            return false;
+        }
+
+        clearstatcache(true, $path);
+
+        if (!is_file($path) || is_link($path)) {
+            return false;
+        }
+
+        $handleStat = fstat($this->handle);
+        $pathStat = @lstat($path);
+
+        return is_array($handleStat)
+            && is_array($pathStat)
+            && $handleStat['dev'] === $pathStat['dev']
+            && $handleStat['ino'] === $pathStat['ino']
+            && $handleStat['size'] === $sizeBytes
+            && $pathStat['size'] === $sizeBytes
+            && (DIRECTORY_SEPARATOR === '\\' || ($pathStat['mode'] & 0777) === 0400);
+    }
+
+    /**
      * Releases the snapshot lock exactly once so its file can be removed or reclaimed.
      */
     public function release(): void

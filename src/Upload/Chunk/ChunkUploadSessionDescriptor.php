@@ -30,6 +30,9 @@ final readonly class ChunkUploadSessionDescriptor
         public int $declaredSize,
         public int $currentOffset,
         public array $context,
+        public ?int $lastChunkOffset = null,
+        public int $lastChunkSize = 0,
+        public ?string $lastChunkSha256 = null,
     ) {
     }
 }

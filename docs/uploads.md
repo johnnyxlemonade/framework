@@ -61,6 +61,8 @@ Files are delivered by application endpoints, never by a filesystem URL.
 `target_directory` selects a relative subdirectory such as `files` or `images`.
 Both upload pipelines append `DirectoryPathGenerator::shard()` using the generated
 filename without its extension, then store the generated filename in that shard.
+The default SHA-256 shard depth is three two-hex-character segments. An explicit
+depth remains available to callers that need a historical layout.
 Chunk completion uses its existing publication token, so retry attempts retain the
 same filename and shard. No database ID or application owner is required by the
 Framework. `storedRelativePath()` is relative to `storage`, including `uploads/`.
@@ -86,36 +88,31 @@ An explicit private risk authorization only permits storage. It does not make th
 execute, include, render inline, deserialize, or extract. Container formats require explicit `container` authorization. Document profiles keep their
 existing extension allowlists; the default document profile explicitly allows container formats.
 
-## Private staging and publication
+## Target-local work files and publication
 
-Every file and image upload is copied once into a cryptographically named snapshot below
-`storage/writable/uploads/staging`. This directory must be outside the public web root and cannot
-contain symbolic-link path components. `UploadPathPolicy` validates all three fixed roots
-(uploads, staging, and chunks) against the web root when it is constructed. Directory operations
-validate their target without repeating this configuration check.
+Before reading framework-owned upload bytes, the framework creates the final three-level shard and
+exclusively opens a server-named `token.part` in that directory. There is no global staging payload
+and no per-file publication directory. `UploadPathPolicy` validates the upload and chunk metadata
+roots against the public web root and rejects traversal and symbolic-link components.
 
 The framework does not trust `UploadedFileInterface::getSize()`. It reads the PSR stream from its
-beginning, counts the bytes actually received, and stops before writing a byte beyond the profile's
-`max_bytes` limit. Empty, unreadable, stalled, truncated, or throwing streams fail before a final
-storage directory or file is created. MIME detection, risk policy, and content validation then use
-only the sealed snapshot; later changes to the original request temporary file cannot affect the
-published bytes.
+beginning, counts and hashes the bytes actually received, and stops before writing a byte beyond the
+profile's `max_bytes` limit. Empty, unreadable, stalled, truncated, or throwing streams fail without
+publishing a file. MIME detection, risk policy, and content validation use only the sealed, read-only
+target-local snapshot.
 
 Image snapshots are completely decoded before publication, including when `reencode` is `false`.
 JPEG, PNG, and WebP decoding retains the image subsystem's width, height, pixel-count, input-byte,
-codec, and conservative PHP memory-budget checks. With `reencode: true`, only newly encoded bytes
-are sealed into a second private snapshot, decoded again, and published; data trailing the original
+codec, and conservative PHP memory-budget checks. With `reencode: true`, newly encoded bytes are
+written to a sibling `token.encoded.part`, decoded again, and published; data trailing the original
 image is therefore not retained.
 
-After every required check succeeds, publication writes a complete temporary file in the
-target-local framework-owned `.lemonade-publication` directory and atomically hard-links it to the
-generated final name. Existing targets are never replaced, a
-concurrent name collision fails safely, and errors after creation of the final link remove that
-link. Request staging files and publication temporaries are removed on both success and handled
-failure. The staging digest and byte count are verified while copying to the publication file;
-the flushed destination size is checked before linking. No additional full-file hash pass runs
-before or after publication. Reusing an existing file on a completion retry still requires matching
-its size and digest.
+After every required check succeeds, publication verifies the work file's measured size and SHA-256,
+atomically hard-links it to the generated final name, and removes the `.part` name. Existing targets
+are never replaced and a concurrent collision fails safely. Normal publication does not copy payload
+bytes. Reusing an existing file on a completion retry still requires matching its size and digest.
+A process failure can leave a sufficiently old work file; scheduled cleanup reclaims it without
+exposing it through persistent-path or delivery contracts.
 
 `target_directory` is always a relative directory below the private upload root. Absolute
 paths, `.` or `..` segments, empty segments, backslashes, stream-wrapper syntax, control characters,
@@ -171,12 +168,15 @@ Optional context must be JSON-serializable and fit the configured encoded-byte l
 `append($uploadId, $offset, $body)` accepts exactly the next byte offset. It reads at most one
 server-authorized chunk, verifies the assembled size against both the declared size and the
 profile's maximum, then advances the stored offset and server-owned chunk counter only after the
-full payload is written. Empty, stalled, throwing, oversized, parallel, and out-of-order streams are
-rejected without advancing metadata. The chunk-count ceiling prevents bypassing request-cost limits
-with an extreme number of tiny chunks.
+full payload is flushed and synchronized and the metadata replacement is durable. If a process dies
+after payload synchronization but before publishing the higher offset, the next append truncates the
+unconfirmed tail back to the last stored offset before writing the retried chunk. A payload shorter
+than its confirmed offset fails closed. Empty, stalled, throwing, oversized, parallel, and
+out-of-order streams are rejected without advancing metadata. The chunk-count ceiling prevents
+bypassing request-cost limits with an extreme number of tiny chunks.
 
-`complete($uploadId)` verifies the final assembled size and wraps the private payload in a PSR-7
-`UploadedFileInterface`. It then delegates to the unchanged standard flow:
+`complete($uploadId)` verifies the final assembled size and submits the existing target-local
+`.part` directly to the standard validators and publication flow without another payload copy:
 
 ```text
 UploadFactory -> Configured*Uploader -> UploadService -> validators -> UploadStorage
@@ -187,11 +187,11 @@ for a normal multipart upload. Deterministic validation and image-processing fai
 retire the session. Storage and other infrastructure failures leave it retryable when no final file
 was returned.
 
-Successful completion atomically renames the session out of the active namespace before returning.
-Only one concurrent `complete()` can therefore succeed. A repeated completion reports a missing
-session and cannot publish another file. If this final confirmation cannot be performed, the newly
-published file is rolled back and the original session remains retryable. `append()`, `complete()` and
-`abort()` serialize on a pre-created session lock; waiting operations never recreate a retired session.
+Successful completion stores a short-lived result receipt in the existing session metadata. A
+repeated authorized `complete()` returns the same published result, including after a lost HTTP
+response. The application calls `confirm()` after its database transaction commits; the receipt
+remains until session expiry so another response retry cannot duplicate the database binding.
+`append()`, `complete()`, `confirm()` and `abort()` serialize on a pre-created session lock.
 Each session requires a random publication token distinct from its bearer upload ID.
 Its lock is created during session initialization; missing locks are never recreated for old sessions. A retry after
 process termination targets the same final filename, repeats all validation and processing, and may
@@ -212,8 +212,7 @@ directory left by an interruption is reclaimed by a later cleanup pass.
 - 512 MiB total declared bytes reserved across active sessions;
 - 1024 chunks per session;
 - 16 KiB of encoded session context;
-- 24 hours before an unlocked staging snapshot is considered orphaned;
-- 128 entries examined by one opportunistic cleanup pass.
+- 24 hours before an unlocked target-local work file is considered orphaned.
 
 `ChunkUploadService::chunkBytes()` exposes the server-authoritative chunk limit to an application
 endpoint; clients do not select their own maximum. Applications with a justified larger workload may
@@ -226,27 +225,21 @@ Temporary data is stored outside the public web root below:
 storage/writable/uploads/chunks/<two-hex-character-shard>/<random-upload-id>/
 ```
 
-Each session contains `meta.json`, `payload.part` once data arrives, and a pre-created per-session lock
-file. Directories use mode `0700`; private payload, metadata and lock files use `0600`. Session IDs are
-cryptographically random bearer capabilities. Session and quota paths reject symbolic links and are
-contained below the private root.
+Each session contains `meta.json` and a pre-created lock file. The assembled payload is the trusted
+target-local `token.part` recorded in the metadata; chunk storage contains no second payload copy.
+Directly derivable publication and replay values are not stored a second time: the publication token
+is the validated `.part` filename and the previous chunk offset is the confirmed offset minus the
+last accepted chunk size. Chunk session metadata is an internal runtime format without legacy-session
+compatibility. Finish or explicitly abort active chunk sessions before deploying a version that
+changes this format; stale metadata from the previous runtime must be retired by scheduled cleanup.
+Directories use mode `0700`; private payload, metadata and lock files use `0600`. Session IDs are
+cryptographically random bearer capabilities. Session, quota, and payload paths reject symbolic links.
 
 ## Cleanup
 
-Starting a normal chunk session opportunistically examines a bounded number of expired sessions
-before reserving quota. Cleanup attempts each session lock without waiting, so initialization,
-append, completion and abort operations cannot stall another session's start request. New sessions
-are fully prepared below a hidden initialization namespace while holding their session lock, then
-atomically published under the global quota lock.
-
-Every normal file or image upload also examines a bounded number of old staging snapshots.
-Snapshots hold a shared process lease; cleanup obtains a non-blocking exclusive lease, so active
-files are skipped. Process termination releases the OS lock, allowing sufficiently old staging
-orphans to be reclaimed by a later upload.
-
-Publication temporaries are removed on success and handled failure. There is no automatic
-publication-orphan scan: per-file sharding means later uploads normally do not revisit the same
-leaf directory. Forced process termination may leave a temporary file for operational cleanup.
+HTTP uploads and session creation do not scan storage. New sessions are fully prepared below a hidden
+metadata initialization namespace while holding their session lock, then atomically published under
+the global quota lock.
 
 The explicit operational command remains available for production maintenance:
 
@@ -254,14 +247,22 @@ The explicit operational command remains available for production maintenance:
 vendor/bin/lemonade upload:chunks:cleanup
 ```
 
-It removes expired or sufficiently old corrupt sessions, retired session directories, and unlocked
-orphan staging snapshots, then reports the reclaimed counts and bytes. Cleanup uses session locks and
-never follows symbolic links or scans outside its private roots.
+A typical scheduler runs it every fifteen minutes from the application root:
+
+```cron
+*/15 * * * * cd /srv/application && php vendor/bin/lemonade upload:chunks:cleanup
+```
+
+It performs a complete explicit pass over expired or sufficiently old corrupt sessions, retired
+session directories, target-local `.part` and `.encoded.part` files, and empty hexadecimal shard
+directories. Cleanup obtains session and file locks without waiting, respects TTL, never follows
+symbolic links, and never scans outside its private roots. Schedule it regularly; otherwise abandoned
+work files and expired completion receipts remain until the next run.
 
 Missing upload directories are created with mode `0700`; new upload files use `0600`.
 Existing directories keep their deployment-managed permissions. Uploads do not traverse parent
-directories to reset modes or require an exact mode match. Staging snapshots retain their
-read-only seal and active-process lease.
+directories to reset modes or require an exact mode match. Work files retain their read-only seal
+during validation and publication.
 
 Final publication requires local-filesystem atomic hard links. The link operation must succeed
 before the temporary name is removed. Filesystems that do not support hard links fail without
@@ -271,21 +272,24 @@ retirement.
 ## Image originals and disposable variants
 
 `ApplicationContext::uploadPath()` always resolves below `storage/uploads`.
-`ImageVariantPathResolver` keeps canonical originals under
-`storage/uploads/images/originals/{shard}/{assetId}/{sourceVersion}/original.{ext}`.
-The original reference no longer has a public/private storage selector.
+`ImageVariantPathResolver` receives each original's validated upload-root-relative storage key from
+application metadata. New originals use the same
+`target_directory/{three-level-shard}/token.ext` layout as generic files; asset ID and source version
+identify the logical image and its cache, not the physical original path.
 
 Variants live separately under
 `storage/cache/images/{shard}/{assetId}/{sourceVersion}/{variantKey}.{ext}`.
-The existing `storage/cache/images/variant-locks` convention is unchanged. The
-asset shard, source version, and variant-key calculation are unchanged; only the
-physical roots differ. Generation, cache lookup, reads, and cleanup use the same
-resolver. No old-path lookup or fallback is provided.
+The existing `storage/cache/images/variant-locks` convention is unchanged. New variant caches use the
+three-level shard, while asset ID, source version, and variant-key calculation remain unchanged.
+Generation, cache lookup, reads, and cleanup use the same resolver. No old-original-path lookup or
+fallback is provided.
 
 Generated `ImageReference` instances expose dimensions and format, not a direct
 public path. Framework no longer registers `PublicUploadImageUrlResolver` or an
 automatic image view helper. Applications deliver uploads through their existing
 endpoints; optional image view helpers require explicit application URL integration.
 
-Deploy the new paths together with the database key updates and physical data move.
-Existing data is not migrated by bootstrap, requests, or cleanup.
+Deploy the new runtime together with the owning package's metadata migration. Historical originals
+remain in place; their historical relative paths are stored as authoritative metadata. Existing data
+is not migrated by bootstrap, requests, or cleanup. Variant cache is regeneratable and may be removed
+during the maintenance rollout.

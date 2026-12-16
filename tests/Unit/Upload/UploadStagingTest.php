@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Tests\Unit\Upload;
 
-use Closure;
 use Lemonade\Framework\Core\Context\ApplicationContext;
 use Lemonade\Framework\Core\Context\DebugMode;
 use Lemonade\Framework\Core\Context\Environment;
@@ -14,43 +13,39 @@ use Lemonade\Framework\Filesystem\Manager\DirectoryManager;
 use Lemonade\Framework\Filesystem\Manager\FileManager;
 use Lemonade\Framework\Filesystem\Manager\LockManager;
 use Lemonade\Framework\Localization\TranslatorInterface;
-use Lemonade\Framework\Upload\Exception\UploadValidationException;
 use Lemonade\Framework\Upload\Chunk\ChunkUploadConfig;
+use Lemonade\Framework\Upload\Exception\UploadStorageException;
+use Lemonade\Framework\Upload\Exception\UploadValidationException;
 use Lemonade\Framework\Upload\Staging\UploadStaging;
 use Lemonade\Framework\Upload\UploadPathPolicy;
 use Nyholm\Psr7\Stream;
-use PHPUnit\Framework\Attributes\DataProvider;
+use Nyholm\Psr7\UploadedFile;
 use PHPUnit\Framework\TestCase;
-use Psr\Http\Message\StreamInterface;
-use Psr\Http\Message\UploadedFileInterface;
 
 final class UploadStagingTest extends TestCase
 {
     private string $basePath = '';
+    private string $target = '';
     private UploadStaging $staging; // @phpstan-ignore property.uninitialized (initialized by PHPUnit setUp)
-    private UploadPathPolicy $pathPolicy; // @phpstan-ignore property.uninitialized (initialized by PHPUnit setUp)
 
     protected function setUp(): void
     {
-        $this->basePath = sys_get_temp_dir() . '/lemonade-staging-' . bin2hex(random_bytes(8));
+        $this->basePath = sys_get_temp_dir() . '/lemonade-target-part-' . bin2hex(random_bytes(8));
         mkdir($this->basePath . '/public', 0700, true);
-
+        $this->target = $this->basePath . '/storage/uploads/files/a1/b2/c3';
+        mkdir($this->target, 0700, true);
+        $directory = new DirectoryManager();
+        $filesystem = new Filesystem($directory, new FileManager(), new LockManager($directory));
         $context = new ApplicationContext(
             Environment::Testing,
             new Path($this->basePath, $this->basePath . '/public'),
             DebugMode::disabled(),
         );
-        $directoryManager = new DirectoryManager();
-        $filesystem = new Filesystem(
-            $directoryManager,
-            new FileManager(),
-            new LockManager($directoryManager),
-        );
-        $this->pathPolicy = new UploadPathPolicy($context);
         $this->staging = new UploadStaging(
-            new UploadStagingTranslatorStub(),
+            new TargetPartTranslatorStub(),
             $filesystem,
-            $this->pathPolicy,
+            new UploadPathPolicy($context),
+            new ChunkUploadConfig(stagingOrphanTtlSeconds: 10),
         );
     }
 
@@ -61,446 +56,116 @@ final class UploadStagingTest extends TestCase
         }
     }
 
-    #[DataProvider('declaredSizeProvider')]
-    public function testUsesStreamedSizeInsteadOfClientDeclaration(?int $declaredSize): void
+    public function testStreamsAndSealsTargetLocalPart(): void
     {
-        $upload = new StagingUploadedFile(
-            Stream::create('hello'),
-            'note.txt',
-            $declaredSize,
+        $path = $this->part('a');
+        $snapshot = $this->staging->stage(
+            new UploadedFile(Stream::create('hello'), 5, UPLOAD_ERR_OK, 'note.txt'),
+            5,
+            $path,
         );
 
-        $snapshot = $this->staging->stage($upload, 5);
-
+        self::assertSame($path, $snapshot->path());
         self::assertSame(5, $snapshot->sizeBytes());
-        self::assertSame('hello', file_get_contents($snapshot->path()));
-        $stagingRoot = $this->pathPolicy->stagingRoot();
-
-        if ($stagingRoot === '') {
-            self::fail('Staging root cannot be empty.');
+        self::assertSame(hash('sha256', 'hello'), $snapshot->sha256());
+        self::assertSame('hello', file_get_contents($path));
+        if (DIRECTORY_SEPARATOR !== '\\') {
+            self::assertSame(0400, fileperms($path) & 0777);
         }
-
-        self::assertStringStartsWith($stagingRoot, $snapshot->path());
-        self::assertStringStartsNotWith($this->basePath . '/public/', $snapshot->path());
 
         $this->staging->discard($snapshot);
-
-        self::assertFileDoesNotExist($snapshot->path());
+        self::assertFileDoesNotExist($path);
     }
 
-    /**
-     * @return iterable<string, array{int|null}>
-     */
-    public static function declaredSizeProvider(): iterable
+    public function testGeneratedOutputUsesSiblingEncodedPart(): void
     {
-        yield 'unknown' => [null];
-        yield 'false empty value' => [0];
-        yield 'false small value' => [1];
-        yield 'false oversized value' => [999];
+        $path = $this->target . '/' . str_repeat('b', 32) . '.encoded.part';
+        $snapshot = $this->staging->stageBytes('encoded', 'image.webp', 20, $path);
+
+        self::assertSame($path, $snapshot->path());
+        self::assertSame('encoded', file_get_contents($path));
     }
 
-    public function testStopsAtTheLimitAndRemovesThePartialSnapshot(): void
+    public function testRejectsOversizedInputAndRemovesPart(): void
     {
-        $upload = new StagingUploadedFile(
-            Stream::create(str_repeat('x', 9)),
-            'oversized.txt',
-            null,
-        );
-
-        $this->expectException(UploadValidationException::class);
-
-        try {
-            $this->staging->stage($upload, 8);
-        } finally {
-            self::assertSame([], $this->stagedFiles());
-        }
-    }
-
-    public function testDoesNotConsultAThrowingClientSizeAccessor(): void
-    {
-        $snapshot = $this->staging->stage(
-            new StagingUploadedFile(
-                Stream::create('actual'),
-                'note.txt',
-                null,
-                sizeThrows: true,
-            ),
-            6,
-        );
-
-        self::assertSame(6, $snapshot->sizeBytes());
-        $this->staging->discard($snapshot);
-    }
-
-    public function testRejectsEmptyAndTransportFailedInputsWithoutLeavingSnapshots(): void
-    {
-        try {
-            $this->staging->stage(
-                new StagingUploadedFile(Stream::create(''), 'empty.txt', 99),
-                8,
-            );
-            self::fail('An empty stream must be rejected.');
-        } catch (UploadValidationException) {
-            self::assertSame([], $this->stagedFiles());
-        }
-
+        $path = $this->part('c');
         $this->expectException(UploadValidationException::class);
 
         try {
             $this->staging->stage(
-                new StagingUploadedFile(
-                    Stream::create('partial'),
-                    'partial.txt',
-                    7,
-                    UPLOAD_ERR_PARTIAL,
-                ),
-                8,
+                new UploadedFile(Stream::create('too large'), 9, UPLOAD_ERR_OK, 'note.txt'),
+                4,
+                $path,
             );
         } finally {
-            self::assertSame([], $this->stagedFiles());
+            self::assertFileDoesNotExist($path);
         }
     }
 
-    public function testReadFailureRemovesThePartialSnapshot(): void
+    public function testExclusiveCreationNeverOverwritesExistingPart(): void
     {
-        $upload = new StagingUploadedFile(
-            new BrokenReadStream(Stream::create('abcdefgh')),
-            'broken.txt',
-            null,
-        );
-
-        $this->expectException(UploadValidationException::class);
+        $path = $this->part('d');
+        file_put_contents($path, 'existing');
+        $this->expectException(UploadStorageException::class);
 
         try {
-            $this->staging->stage($upload, 16);
+            $this->staging->stageBytes('new', 'note.txt', 10, $path);
         } finally {
-            self::assertSame([], $this->stagedFiles());
+            self::assertSame('existing', file_get_contents($path));
         }
     }
 
-    public function testIncompleteStreamRemovesThePartialSnapshot(): void
+    public function testSnapshotUsesExistingPartWithoutCopyingIt(): void
     {
-        $upload = new StagingUploadedFile(
-            new StallingReadStream(Stream::create('abcdefgh')),
-            'incomplete.txt',
-            null,
-        );
+        $path = $this->part('e');
+        file_put_contents($path, 'assembled');
+        $inode = fileinode($path);
 
-        $this->expectException(UploadValidationException::class);
+        $snapshot = $this->staging->snapshot($path, 'note.txt', 20);
 
-        try {
-            $this->staging->stage($upload, 16);
-        } finally {
-            self::assertSame([], $this->stagedFiles());
-        }
+        self::assertSame($inode, fileinode($snapshot->path()));
+        self::assertSame(hash('sha256', 'assembled'), $snapshot->sha256());
     }
 
-    public function testCleanupCannotRemoveSnapshotWhileItsStreamIsStillBeingCopied(): void
+    public function testExplicitCleanupSkipsLockedPartAndRemovesItAfterRelease(): void
     {
-        $cleanupResult = null;
-        $activePath = null;
-        $now = time();
-        $stream = new CleanupDuringReadStream(
-            Stream::create('slow bytes'),
-            function () use (&$cleanupResult, &$activePath, $now): void {
-                $files = $this->stagedFiles();
-                self::assertCount(1, $files);
-                $activePath = $files[0];
-                touch(
-                    $activePath,
-                    $now - ChunkUploadConfig::DEFAULT_STAGING_ORPHAN_TTL_SECONDS - 1,
-                );
-                $cleanupResult = $this->staging->cleanupOrphans($now);
-            },
-        );
+        $path = $this->part('f');
+        $snapshot = $this->staging->stageBytes('orphan', 'note.txt', 20, $path);
+        touch($path, 1);
 
-        $snapshot = $this->staging->stage(
-            new StagingUploadedFile($stream, 'slow.txt', null),
-            1024,
-        );
-
-        self::assertSame(0, $cleanupResult);
-        self::assertSame($activePath, $snapshot->path());
-        self::assertFileExists($snapshot->path());
-        $this->staging->discard($snapshot);
-    }
-
-    public function testSourceMutationCannotChangeTheCreatedSnapshot(): void
-    {
-        $source = $this->basePath . '/source.txt';
-        file_put_contents($source, 'validated bytes');
-        $resource = fopen($source, 'rb');
-
-        if ($resource === false) {
-            self::fail('Source fixture cannot be opened.');
-        }
-
-        $snapshot = $this->staging->stage(
-            new StagingUploadedFile(Stream::create($resource), 'note.txt', null),
-            1024,
-        );
-
-        file_put_contents($source, 'attacker replacement');
-
-        self::assertSame('validated bytes', file_get_contents($snapshot->path()));
-        self::assertSame(hash('sha256', 'validated bytes'), $snapshot->sha256());
-        $this->staging->discard($snapshot);
-    }
-
-    public function testCleanupSkipsActiveSnapshotAndReclaimsItAfterLeaseRelease(): void
-    {
-        $snapshot = $this->staging->stage(
-            new StagingUploadedFile(Stream::create('orphan'), 'orphan.txt', null),
-            1024,
-        );
-        $now = time();
-        touch(
-            $snapshot->path(),
-            $now - ChunkUploadConfig::DEFAULT_STAGING_ORPHAN_TTL_SECONDS - 1,
-        );
-
-        self::assertSame(0, $this->staging->cleanupOrphans($now));
-        self::assertFileExists($snapshot->path());
-
+        self::assertSame(0, $this->staging->cleanupOrphans(20));
         $snapshot->releaseLease();
-
-        self::assertSame(1, $this->staging->cleanupOrphans($now));
-        self::assertFileDoesNotExist($snapshot->path());
+        self::assertSame(1, $this->staging->cleanupOrphans(20));
+        self::assertFileDoesNotExist($path);
+        self::assertDirectoryDoesNotExist($this->target);
+        self::assertDirectoryExists($this->basePath . '/storage/uploads/files');
     }
 
-    public function testOrdinaryUploadReclaimsOrphanLeftByTerminatedProcess(): void
+    public function testExplicitCleanupPreservesActiveSessionPayloadWithoutAnOpenHandle(): void
     {
-        if (!function_exists('pcntl_fork')) {
-            self::markTestSkipped('The pcntl extension is required to simulate process termination.');
-        }
+        $path = $this->part('a');
+        file_put_contents($path, 'active');
+        touch($path, 1);
 
-        $pathFile = $this->basePath . '/orphan-path';
-        $processId = pcntl_fork();
-
-        if ($processId === -1) {
-            self::fail('Orphan simulation process cannot be created.');
-        }
-
-        if ($processId === 0) {
-            $snapshot = $this->staging->stage(
-                new StagingUploadedFile(Stream::create('crashed'), 'crashed.txt', null),
-                1024,
-            );
-            file_put_contents($pathFile, $snapshot->path());
-            exit(0);
-        }
-
-        $status = 0;
-        pcntl_waitpid($processId, $status);
-        self::assertSame(0, pcntl_wexitstatus($status));
-        $orphan = file_get_contents($pathFile);
-
-        if (!is_string($orphan) || $orphan === '') {
-            self::fail('Terminated process did not expose its orphan fixture path.');
-        }
-
-        touch(
-            $orphan,
-            time() - ChunkUploadConfig::DEFAULT_STAGING_ORPHAN_TTL_SECONDS - 1,
-        );
-        $replacement = $this->staging->stage(
-            new StagingUploadedFile(Stream::create('replacement'), 'replacement.txt', null),
-            1024,
-        );
-
-        self::assertFileDoesNotExist($orphan);
-        $this->staging->discard($replacement);
+        self::assertSame(0, $this->staging->cleanupOrphans(20, [$path]));
+        self::assertFileExists($path);
     }
 
-    /**
-     * @return list<string>
-     */
-    private function stagedFiles(): array
+    public function testCleanupDoesNotCreateMissingUploadRoot(): void
     {
-        $files = glob($this->pathPolicy->stagingRoot() . '/*.stage');
+        (new DirectoryManager())->delete($this->basePath . '/storage/uploads');
 
-        return $files === false ? [] : $files;
+        self::assertSame(0, $this->staging->cleanupOrphans(20));
+        self::assertDirectoryDoesNotExist($this->basePath . '/storage/uploads');
+    }
+
+    private function part(string $character): string
+    {
+        return $this->target . '/' . str_repeat($character, 32) . '.part';
     }
 }
 
-final readonly class StagingUploadedFile implements UploadedFileInterface
-{
-    public function __construct(
-        private StreamInterface $stream,
-        private string $filename,
-        private ?int $declaredSize,
-        private int $error = UPLOAD_ERR_OK,
-        private bool $sizeThrows = false,
-    ) {
-    }
-
-    public function getStream(): StreamInterface
-    {
-        return $this->stream;
-    }
-
-    public function moveTo(string $targetPath): void
-    {
-        throw new \LogicException('Staging must never call moveTo().');
-    }
-
-    public function getSize(): ?int
-    {
-        if ($this->sizeThrows) {
-            throw new \RuntimeException('Client size must not be consulted.');
-        }
-
-        return $this->declaredSize;
-    }
-
-    public function getError(): int
-    {
-        return $this->error;
-    }
-
-    public function getClientFilename(): string
-    {
-        return $this->filename;
-    }
-
-    public function getClientMediaType(): string
-    {
-        return 'application/octet-stream';
-    }
-}
-
-abstract class DelegatingTestStream implements StreamInterface
-{
-    public function __construct(protected readonly StreamInterface $inner)
-    {
-    }
-
-    public function __toString(): string
-    {
-        return (string) $this->inner;
-    }
-
-    public function close(): void
-    {
-        $this->inner->close();
-    }
-
-    public function detach()
-    {
-        return $this->inner->detach();
-    }
-
-    public function getSize(): ?int
-    {
-        return $this->inner->getSize();
-    }
-
-    public function tell(): int
-    {
-        return $this->inner->tell();
-    }
-
-    public function eof(): bool
-    {
-        return $this->inner->eof();
-    }
-
-    public function isSeekable(): bool
-    {
-        return $this->inner->isSeekable();
-    }
-
-    public function seek(int $offset, int $whence = SEEK_SET): void
-    {
-        $this->inner->seek($offset, $whence);
-    }
-
-    public function rewind(): void
-    {
-        $this->inner->rewind();
-    }
-
-    public function isWritable(): bool
-    {
-        return $this->inner->isWritable();
-    }
-
-    public function write(string $string): int
-    {
-        return $this->inner->write($string);
-    }
-
-    public function isReadable(): bool
-    {
-        return $this->inner->isReadable();
-    }
-
-    public function getContents(): string
-    {
-        return $this->inner->getContents();
-    }
-
-    public function getMetadata(?string $key = null)
-    {
-        return $this->inner->getMetadata($key);
-    }
-}
-
-final class BrokenReadStream extends DelegatingTestStream
-{
-    private int $reads = 0;
-
-    public function read(int $length): string
-    {
-        ++$this->reads;
-
-        if ($this->reads > 1) {
-            throw new \RuntimeException('Simulated stream read failure.');
-        }
-
-        return $this->inner->read(min(4, $length));
-    }
-}
-
-final class StallingReadStream extends DelegatingTestStream
-{
-    private int $reads = 0;
-
-    public function read(int $length): string
-    {
-        ++$this->reads;
-
-        if ($this->reads > 1) {
-            return '';
-        }
-
-        return $this->inner->read(min(4, $length));
-    }
-}
-
-final class CleanupDuringReadStream extends DelegatingTestStream
-{
-    private bool $invoked = false;
-
-    public function __construct(
-        StreamInterface $inner,
-        private readonly Closure $duringRead,
-    ) {
-        parent::__construct($inner);
-    }
-
-    public function read(int $length): string
-    {
-        if (!$this->invoked) {
-            $this->invoked = true;
-            ($this->duringRead)();
-        }
-
-        return $this->inner->read($length);
-    }
-}
-
-final class UploadStagingTranslatorStub implements TranslatorInterface
+final class TargetPartTranslatorStub implements TranslatorInterface
 {
     public function setLocale(?string $locale): self
     {
@@ -532,6 +197,6 @@ final class UploadStagingTranslatorStub implements TranslatorInterface
     {
         unset($locale);
 
-        return ['messages' => ['ok' => 'ok']];
+        return [];
     }
 }

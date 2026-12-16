@@ -17,7 +17,7 @@ namespace Lemonade\Framework\Upload\Chunk;
 use InvalidArgumentException;
 
 /**
- * Holds safe default limits for chunk reservations, transport, metadata, and temporary cleanup.
+ * Holds safe default limits for chunk reservations, transport, metadata, and scheduled cleanup.
  *
  * Applications with exceptional workloads may replace the container singleton while profile-specific
  * maximum file sizes remain independently enforced.
@@ -31,10 +31,9 @@ final readonly class ChunkUploadConfig
     public const int DEFAULT_MAX_CHUNKS_PER_SESSION = 1024;
     public const int DEFAULT_MAX_CONTEXT_BYTES = 16 * 1024;
     public const int DEFAULT_STAGING_ORPHAN_TTL_SECONDS = 24 * 3600;
-    public const int DEFAULT_CLEANUP_BATCH_SIZE = 128;
 
     /**
-     * Initializes positive transport, reservation, metadata, and opportunistic-cleanup limits.
+     * Initializes positive transport, reservation, metadata, and cleanup limits.
      */
     public function __construct(
         private int $chunkBytes = self::DEFAULT_CHUNK_BYTES,
@@ -44,7 +43,6 @@ final readonly class ChunkUploadConfig
         private int $maxChunksPerSession = self::DEFAULT_MAX_CHUNKS_PER_SESSION,
         private int $maxContextBytes = self::DEFAULT_MAX_CONTEXT_BYTES,
         private int $stagingOrphanTtlSeconds = self::DEFAULT_STAGING_ORPHAN_TTL_SECONDS,
-        private int $cleanupBatchSize = self::DEFAULT_CLEANUP_BATCH_SIZE,
     ) {
         if ($this->chunkBytes <= 0) {
             throw new InvalidArgumentException('Chunk upload chunk bytes must be greater than zero.');
@@ -74,9 +72,6 @@ final readonly class ChunkUploadConfig
             throw new InvalidArgumentException('Upload staging orphan TTL must be greater than zero.');
         }
 
-        if ($this->cleanupBatchSize <= 0) {
-            throw new InvalidArgumentException('Upload cleanup batch size must be greater than zero.');
-        }
     }
 
     /**
@@ -128,18 +123,11 @@ final readonly class ChunkUploadConfig
     }
 
     /**
-     * Returns how old an unlocked staging snapshot must be before automatic orphan cleanup.
+     * Returns how old an unlocked target-local work file must be before scheduled orphan cleanup.
      */
     public function stagingOrphanTtlSeconds(): int
     {
         return $this->stagingOrphanTtlSeconds;
     }
 
-    /**
-     * Returns the maximum number of temporary entries examined by one opportunistic cleanup pass.
-     */
-    public function cleanupBatchSize(): int
-    {
-        return $this->cleanupBatchSize;
-    }
 }

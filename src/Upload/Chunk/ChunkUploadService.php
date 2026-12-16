@@ -20,14 +20,12 @@ use Lemonade\Framework\Upload\Exception\UploadStorageException;
 use Lemonade\Framework\Upload\Exception\UploadValidationException;
 use Lemonade\Framework\Upload\Storage\UploadStorage;
 use Lemonade\Framework\Upload\UploadFactory;
+use Lemonade\Framework\Upload\UploadPathPolicy;
 use Lemonade\Framework\Upload\UploadService;
 use Lemonade\Framework\Upload\ValueObject\UploadedFile as UploadResult;
 use Lemonade\Framework\Upload\ValueObject\UploadedImage;
-use Nyholm\Psr7\UploadedFile;
 use Psr\Http\Message\StreamInterface;
 
-use function fclose;
-use function fopen;
 use function json_encode;
 use function random_bytes;
 use function strlen;
@@ -53,6 +51,7 @@ final readonly class ChunkUploadService
         private UploadFactory $uploads,
         private UploadStorage $storage,
         private UploadService $uploadService,
+        private UploadPathPolicy $pathPolicy,
     ) {
     }
 
@@ -87,8 +86,6 @@ final readonly class ChunkUploadService
         }
 
         $this->validateContext($context);
-        $this->cleanupExpired();
-
         try {
             $uploadId = bin2hex(random_bytes(32));
             $publicationToken = bin2hex(random_bytes(32));
@@ -97,6 +94,17 @@ final readonly class ChunkUploadService
         }
 
         $createdAt = time();
+        $options = $kind === 'file'
+            ? $this->uploads->fileOptions($profile)
+            : $this->uploads->imageOptions($profile);
+        [, $relativeDirectory, $token] = $this->uploadService->target(
+            $options->targetDirectory(),
+            $options->targetRelativeDirectory(),
+            $publicationToken,
+        );
+        $payloadStoragePath = $this->pathPolicy->workStoragePathFromStoredRelative(
+            $this->storage->buildRelativePath($relativeDirectory, $token . '.part'),
+        );
         $session = new ChunkUploadSession(
             uploadId: $uploadId,
             kind: $kind,
@@ -107,7 +115,7 @@ final readonly class ChunkUploadService
             currentOffset: 0,
             createdAt: $createdAt,
             expiresAt: $createdAt + $this->config->ttlSeconds(),
-            publicationToken: $publicationToken,
+            payloadStoragePath: $payloadStoragePath,
             context: $context,
             chunkCount: 0,
             maxChunks: $this->config->maxChunksPerSession(),
@@ -134,6 +142,9 @@ final readonly class ChunkUploadService
                 declaredSize: $session->declaredSize(),
                 currentOffset: $session->currentOffset(),
                 context: $session->context(),
+                lastChunkOffset: $session->lastChunkOffset(),
+                lastChunkSize: $session->lastChunkSize(),
+                lastChunkSha256: $session->lastChunkSha256(),
             );
         });
 
@@ -158,7 +169,12 @@ final readonly class ChunkUploadService
             $session = $this->activeSession($uploadId);
             $payloadSize = $this->store->payloadSize($uploadId);
 
-            if ($payloadSize !== $session->currentOffset()) {
+            if ($payloadSize > $session->currentOffset()) {
+                $this->store->restoreConfirmedPayload($session);
+                $payloadSize = $session->currentOffset();
+            }
+
+            if ($payloadSize < $session->currentOffset()) {
                 throw new UploadStorageException('Chunk upload payload does not match its metadata.');
             }
 
@@ -172,15 +188,7 @@ final readonly class ChunkUploadService
                 );
             }
 
-            $chunk = $this->readChunk($body);
-
-            $nextOffset = $session->currentOffset() + strlen($chunk);
-
-            if ($nextOffset > $session->declaredSize() || $nextOffset > $session->maxBytes()) {
-                throw new UploadValidationException('Chunk upload exceeds its declared or configured size.');
-            }
-
-            return $this->store->append($session, $chunk);
+            return $this->store->append($session, $body, $this->config->chunkBytes());
         });
 
         if (!$result instanceof ChunkUploadSession) {
@@ -199,6 +207,10 @@ final readonly class ChunkUploadService
     {
         $result = $this->store->withLock($uploadId, function () use ($uploadId): UploadResult|UploadedImage {
             $session = $this->activeSession($uploadId);
+            if ($session->completion() instanceof ChunkUploadCompletion) {
+                return $session->completion()->result($this->pathPolicy);
+            }
+
             $payloadSize = $this->store->payloadSize($uploadId);
 
             if ($session->currentOffset() !== $session->declaredSize()) {
@@ -215,41 +227,25 @@ final readonly class ChunkUploadService
                 throw new UploadValidationException('Chunk upload payload is inconsistent.');
             }
 
-            $resource = fopen($this->store->payloadPath($uploadId), 'rb');
-
-            if ($resource === false) {
-                throw new UploadStorageException('Chunk upload payload cannot be opened for completion.');
-            }
-
             $uploaded = null;
             $terminalFailure = null;
 
             try {
-                $file = new UploadedFile(
-                    $resource,
-                    $payloadSize,
-                    UPLOAD_ERR_OK,
-                    $session->originalFilename(),
-                    'application/octet-stream',
-                );
-
                 $uploaded = $session->kind() === 'file'
-                    ? $this->uploadService->uploadFile(
-                        $file,
+                    ? $this->uploadService->completeFilePart(
+                        $this->store->payloadPath($uploadId),
+                        $session->originalFilename(),
                         $this->uploads->fileOptions($session->profile()),
                         $session->publicationToken(),
-                        true,
                     )
-                    : $this->uploadService->uploadImage(
-                        $file,
+                    : $this->uploadService->completeImagePart(
+                        $this->store->payloadPath($uploadId),
+                        $session->originalFilename(),
                         $this->uploads->imageOptions($session->profile()),
                         $session->publicationToken(),
-                        true,
                     );
             } catch (UploadValidationException|UploadImageProcessingException $exception) {
                 $terminalFailure = $exception;
-            } finally {
-                fclose($resource);
             }
 
             if ($terminalFailure instanceof UploadValidationException) {
@@ -268,23 +264,9 @@ final readonly class ChunkUploadService
                 throw new UploadStorageException('Chunk upload pipeline returned no persisted result.');
             }
 
-            try {
-                $this->store->remove($uploadId);
-            } catch (\Throwable $exception) {
-                try {
-                    $this->storage->rollbackPublished($uploaded);
-                } catch (\Throwable $rollbackException) {
-                    throw new UploadStorageException(
-                        'Chunk upload completion could not be confirmed or rolled back.',
-                        previous: $rollbackException,
-                    );
-                }
-
-                throw new UploadStorageException(
-                    'Chunk upload completion could not be confirmed; the published file was rolled back.',
-                    previous: $exception,
-                );
-            }
+            $completed = $session->withCompletion(ChunkUploadCompletion::fromUpload($uploaded, $this->pathPolicy));
+            $this->store->save($completed);
+            $this->store->discardPayload($completed);
 
             return $uploaded;
         });
@@ -294,6 +276,28 @@ final readonly class ChunkUploadService
         }
 
         return $result;
+    }
+
+    /**
+     * Marks a durable completion receipt after its application database binding succeeds.
+     */
+    public function confirm(string $uploadId): void
+    {
+        $result = $this->store->withLock($uploadId, function () use ($uploadId): bool {
+            $session = $this->activeSession($uploadId);
+            $completion = $session->completion();
+            if (!$completion instanceof ChunkUploadCompletion) {
+                throw new UploadValidationException('Chunk upload has not been completed.');
+            }
+
+            $this->store->save($session->withCompletion($completion->confirmed(time())));
+
+            return true;
+        });
+
+        if ($result !== true) {
+            throw new UploadValidationException('Chunk upload session does not exist.');
+        }
     }
 
     /**
@@ -316,13 +320,8 @@ final readonly class ChunkUploadService
         $removedSessions = 0;
         $releasedBytes = 0;
         $now = time();
-        $examined = 0;
 
         foreach ($this->store->uploadIds() as $uploadId) {
-            if (++$examined > $this->config->cleanupBatchSize()) {
-                break;
-            }
-
             $result = $this->store->tryWithLock($uploadId, function () use ($uploadId, $now): ?int {
                 try {
                     $session = $this->store->load($uploadId);
@@ -402,65 +401,6 @@ final readonly class ChunkUploadService
         if (strlen($encoded) > $this->config->maxContextBytes()) {
             throw new UploadValidationException('Chunk upload context exceeds the configured size limit.');
         }
-    }
-
-    private function readChunk(StreamInterface $body): string
-    {
-        $limit = $this->config->chunkBytes();
-        $chunk = '';
-
-        try {
-            while (true) {
-                if ($this->streamReachedEnd($body)) {
-                    break;
-                }
-
-                $remaining = $limit - strlen($chunk);
-                $readBytes = min(8192, $remaining + 1);
-                $part = $body->read($readBytes);
-
-                if ($part === '') {
-                    if ($this->streamReachedEnd($body)) {
-                        break;
-                    }
-
-                    throw new UploadValidationException('Chunk upload stream is incomplete.');
-                }
-
-                if (strlen($part) > $readBytes || strlen($part) > $remaining) {
-                    throw new UploadValidationException('Chunk upload payload exceeds the maximum chunk size.');
-                }
-
-                $chunk .= $part;
-            }
-        } catch (UploadValidationException $exception) {
-            throw $exception;
-        } catch (\Throwable $exception) {
-            throw new UploadValidationException(
-                'Chunk upload stream cannot be read.',
-                previous: $exception,
-            );
-        }
-
-        if ($chunk === '') {
-            throw new UploadValidationException('Chunk upload payload cannot be empty.');
-        }
-
-        if (strlen($chunk) > $limit) {
-            throw new UploadValidationException('Chunk upload payload exceeds the maximum chunk size.');
-        }
-
-        return $chunk;
-    }
-
-    /**
-     * Stream state may change after every read, including for non-seekable inputs.
-     *
-     * @phpstan-impure
-     */
-    private function streamReachedEnd(StreamInterface $body): bool
-    {
-        return $body->eof();
     }
 
     private function activeSession(string $uploadId): ChunkUploadSession

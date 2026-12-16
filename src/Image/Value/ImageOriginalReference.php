@@ -15,6 +15,7 @@ declare(strict_types=1);
 namespace Lemonade\Framework\Image\Value;
 
 use Lemonade\Framework\Image\Exception\ImageValidationException;
+use Lemonade\Framework\Upload\UploadPathPolicy;
 
 /**
  * Points to a versioned persistent source without exposing an absolute path or requiring public delivery.
@@ -30,13 +31,16 @@ final readonly class ImageOriginalReference
         private ImageFormat $format,
         private ImageDimensions $dimensions,
     ) {
-        if (
-            $relativePath === ''
-            || str_starts_with($relativePath, '/')
-            || str_contains($relativePath, '\\')
-            || preg_match('#(^|/)\.\.?(/|$)#', $relativePath) === 1
-            || preg_match('/^[A-Za-z0-9_-]+$/', $sourceVersion) !== 1
-        ) {
+        try {
+            $normalizedPath = UploadPathPolicy::normalizeStoragePath($relativePath);
+        } catch (\InvalidArgumentException $exception) {
+            throw new ImageValidationException(
+                'Original reference must use safe relative storage and version values.',
+                previous: $exception,
+            );
+        }
+
+        if ($normalizedPath !== $relativePath || preg_match('/^[A-Za-z0-9_-]+$/', $sourceVersion) !== 1) {
             throw new ImageValidationException('Original reference must use safe relative storage and version values.');
         }
     }

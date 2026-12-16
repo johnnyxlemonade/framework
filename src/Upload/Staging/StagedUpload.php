@@ -66,6 +66,14 @@ final readonly class StagedUpload
     }
 
     /**
+     * Verifies the locked, read-only inode identity without reading the payload again.
+     */
+    public function matchesSealedPath(): bool
+    {
+        return $this->lease?->matches($this->path, $this->sizeBytes) ?? false;
+    }
+
+    /**
      * Releases the internal lifecycle lock after publication or failure cleanup begins.
      */
     public function releaseLease(): void

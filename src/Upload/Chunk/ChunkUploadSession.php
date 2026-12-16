@@ -15,9 +15,10 @@ declare(strict_types=1);
 namespace Lemonade\Framework\Upload\Chunk;
 
 use InvalidArgumentException;
+use Lemonade\Framework\Upload\UploadPathPolicy;
 
 /**
- * Carries immutable metadata for one active sequential upload assembled in temporary storage.
+ * Carries immutable metadata for one active sequential upload assembled in its target-local work file.
  *
  * Its offsets and expiry describe the trusted server-side state rather than client-supplied progress.
  */
@@ -38,10 +39,13 @@ final readonly class ChunkUploadSession
         private int $currentOffset,
         private int $createdAt,
         private int $expiresAt,
-        private string $publicationToken,
+        private string $payloadStoragePath,
         private array $context = [],
         private int $chunkCount = 0,
         private int $maxChunks = ChunkUploadConfig::DEFAULT_MAX_CHUNKS_PER_SESSION,
+        private int $lastChunkSize = 0,
+        private ?string $lastChunkSha256 = null,
+        private ?ChunkUploadCompletion $completion = null,
     ) {
         if (!in_array($this->kind, ['file', 'image'], true)) {
             throw new InvalidArgumentException('Chunk upload kind must be file or image.');
@@ -51,8 +55,16 @@ final readonly class ChunkUploadSession
             throw new InvalidArgumentException('Chunk upload session requires ID, profile, and original filename.');
         }
 
-        if (preg_match('/^[a-f0-9]{64}$/', $this->publicationToken) !== 1) {
-            throw new InvalidArgumentException('Chunk upload publication token is invalid.');
+        try {
+            $payloadStoragePath = UploadPathPolicy::normalizeWorkStoragePath($this->payloadStoragePath);
+        } catch (InvalidArgumentException $exception) {
+            throw new InvalidArgumentException('Chunk upload payload storage path is invalid.', previous: $exception);
+        }
+        if (
+            $payloadStoragePath !== $this->payloadStoragePath
+            || preg_match('/^[a-f0-9]{64}\.part$/D', basename($payloadStoragePath)) !== 1
+        ) {
+            throw new InvalidArgumentException('Chunk upload payload storage path is invalid.');
         }
 
         if (
@@ -71,6 +83,17 @@ final readonly class ChunkUploadSession
             || $this->chunkCount > $this->maxChunks
         ) {
             throw new InvalidArgumentException('Chunk upload session offsets are invalid.');
+        }
+
+        if (
+            ($this->chunkCount === 0 && ($this->lastChunkSize !== 0 || $this->lastChunkSha256 !== null))
+            || ($this->chunkCount > 0 && (
+                $this->lastChunkSize <= 0
+                || $this->lastChunkSize > $this->currentOffset
+                || preg_match('/^[a-f0-9]{64}$/', (string) $this->lastChunkSha256) !== 1
+            ))
+        ) {
+            throw new InvalidArgumentException('Chunk upload replay metadata is invalid.');
         }
 
         if ($this->expiresAt <= $this->createdAt) {
@@ -128,6 +151,8 @@ final readonly class ChunkUploadSession
 
     /**
      * Returns the next byte offset required from a sequential append request.
+     *
+     * @return int<0, max>
      */
     public function currentOffset(): int
     {
@@ -150,12 +175,40 @@ final readonly class ChunkUploadSession
         return $this->maxChunks;
     }
 
+    public function lastChunkOffset(): ?int
+    {
+        return $this->chunkCount === 0 ? null : $this->currentOffset - $this->lastChunkSize;
+    }
+
+    public function lastChunkSize(): int
+    {
+        return $this->lastChunkSize;
+    }
+
+    public function lastChunkSha256(): ?string
+    {
+        return $this->lastChunkSha256;
+    }
+
+    public function completion(): ?ChunkUploadCompletion
+    {
+        return $this->completion;
+    }
+
     /**
      * Returns the private random token that makes completion retries target one stable filename.
      */
     public function publicationToken(): string
     {
-        return $this->publicationToken;
+        return substr(basename($this->payloadStoragePath), 0, -5);
+    }
+
+    /**
+     * Returns the trusted payload key relative to the private upload root.
+     */
+    public function payloadStoragePath(): string
+    {
+        return $this->payloadStoragePath;
     }
 
     /**
@@ -195,7 +248,7 @@ final readonly class ChunkUploadSession
     /**
      * Returns a new metadata snapshot after a fully persisted append advances the byte offset.
      */
-    public function withAppendedChunk(int $currentOffset): self
+    public function withAppendedChunk(int $currentOffset, string $sha256): self
     {
         return new self(
             uploadId: $this->uploadId,
@@ -207,10 +260,35 @@ final readonly class ChunkUploadSession
             currentOffset: $currentOffset,
             createdAt: $this->createdAt,
             expiresAt: $this->expiresAt,
-            publicationToken: $this->publicationToken,
+            payloadStoragePath: $this->payloadStoragePath,
             context: $this->context,
             chunkCount: $this->chunkCount + 1,
             maxChunks: $this->maxChunks,
+            lastChunkSize: $currentOffset - $this->currentOffset,
+            lastChunkSha256: $sha256,
+            completion: $this->completion,
+        );
+    }
+
+    public function withCompletion(ChunkUploadCompletion $completion): self
+    {
+        return new self(
+            uploadId: $this->uploadId,
+            kind: $this->kind,
+            profile: $this->profile,
+            originalFilename: $this->originalFilename,
+            declaredSize: $this->declaredSize,
+            maxBytes: $this->maxBytes,
+            currentOffset: $this->currentOffset,
+            createdAt: $this->createdAt,
+            expiresAt: $this->expiresAt,
+            payloadStoragePath: $this->payloadStoragePath,
+            context: $this->context,
+            chunkCount: $this->chunkCount,
+            maxChunks: $this->maxChunks,
+            lastChunkSize: $this->lastChunkSize,
+            lastChunkSha256: $this->lastChunkSha256,
+            completion: $completion,
         );
     }
 }

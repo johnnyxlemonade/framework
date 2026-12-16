@@ -14,6 +14,7 @@ use Lemonade\Framework\Image\Value\ImageAsset;
 use Lemonade\Framework\Image\Value\ImageDimensions;
 use Lemonade\Framework\Image\Value\ImageFormat;
 use Lemonade\Framework\Image\Value\ImageQuality;
+use Lemonade\Framework\Image\Value\ImageOriginalReference;
 use Lemonade\Framework\Image\Value\ImageVariantDefinition;
 use PHPUnit\Framework\TestCase;
 
@@ -22,12 +23,17 @@ final class ImageVariantPathResolverTest extends TestCase
     public function testCanonicalOriginalAndVariantPathsUseApplicationContextAndSharding(): void
     {
         $resolver = new ImageVariantPathResolver($this->context(), new DirectoryPathGenerator());
-        $original = $resolver->originalReference('asset-1', 'v1', ImageFormat::Png, new ImageDimensions(100, 50));
+        $original = new ImageOriginalReference(
+            'images/a1/b2/c3/source.png',
+            'v1',
+            ImageFormat::Png,
+            new ImageDimensions(100, 50),
+        );
         $asset = new ImageAsset('asset-1', $original);
         $definition = new ImageVariantDefinition(new ImageDimensions(64, 64), ImageFormat::Webp, ImageQuality::fromInt(80));
         $path = $resolver->variantPath($asset, $definition);
         $shard = rtrim((new DirectoryPathGenerator())->shard('asset-1'), '/');
-        self::assertStringContainsString('/storage/uploads/images/originals/' . $shard . '/asset-1/v1/original.png', $resolver->originalPath($asset));
+        self::assertStringContainsString('/storage/uploads/images/a1/b2/c3/source.png', $resolver->originalPath($asset));
         self::assertStringContainsString('/storage/cache/images/' . $shard . '/asset-1/v1/', $path);
         self::assertStringEndsWith('.webp', $path);
         self::assertSame($path, $resolver->variantPath($asset, $definition));
@@ -41,8 +47,13 @@ final class ImageVariantPathResolverTest extends TestCase
     public function testOriginalUsesPrivateUploadBoundary(): void
     {
         $resolver = new ImageVariantPathResolver($this->context(), new DirectoryPathGenerator());
-        $original = $resolver->originalReference('asset-1', 'v1', ImageFormat::Jpeg, new ImageDimensions(1, 1));
-        self::assertStringContainsString('/storage/uploads/images/originals/', $resolver->originalPath(new ImageAsset('asset-1', $original)));
+        $original = new ImageOriginalReference(
+            'images/d4/e5/f6/source.jpg',
+            'v1',
+            ImageFormat::Jpeg,
+            new ImageDimensions(1, 1),
+        );
+        self::assertStringContainsString('/storage/uploads/images/d4/e5/f6/', $resolver->originalPath(new ImageAsset('asset-1', $original)));
     }
 
     private function context(): ApplicationContext { return new ApplicationContext(Environment::Testing, new Path('/framework', '/framework/public'), DebugMode::disabled()); }

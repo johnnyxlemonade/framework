@@ -19,6 +19,7 @@ use Lemonade\Framework\Image\Gd\GdImageProcessor;
 use Lemonade\Framework\Mime\MimeType;
 use Lemonade\Framework\Mime\MimeTypeCatalog;
 use Lemonade\Framework\Mime\MimeTypeDetector;
+use Lemonade\Framework\Mime\MimeTypeDetectorInterface;
 use Lemonade\Framework\Upload\Exception\UploadValidationException;
 use Lemonade\Framework\Upload\FileUploadValidator;
 use Lemonade\Framework\Upload\ImageUploadOptions;
@@ -62,7 +63,7 @@ final class ImageUploadValidatorTest extends TestCase
 
     public function testRejectsDifferentDetectedAndActualImageMimeTypes(): void
     {
-        $detector = new CountingMimeTypeDetector(MimeType::fromString('image/jpeg'));
+        $detector = new ImageCountingMimeTypeDetector(MimeType::fromString('image/jpeg'));
         $validator = $this->imageValidator($detector);
         $upload = $this->snapshot('image.jpg', $this->pngBytes());
 
@@ -77,7 +78,7 @@ final class ImageUploadValidatorTest extends TestCase
 
     public function testAcceptsMatchingDetectedAndActualImageMimeTypes(): void
     {
-        $detector = new CountingMimeTypeDetector(MimeType::fromString('image/png'));
+        $detector = new ImageCountingMimeTypeDetector(MimeType::fromString('image/png'));
         $validator = $this->imageValidator($detector);
         $upload = $this->snapshot('image.png', $this->pngBytes());
 
@@ -110,7 +111,7 @@ final class ImageUploadValidatorTest extends TestCase
         try {
             $this->service()->uploadImage($upload, $this->options(reencode: false));
         } finally {
-            self::assertDirectoryDoesNotExist($this->basePath . '/storage/uploads/images');
+            self::assertSame([], $this->uploadFiles('images'));
             self::assertSame([], $this->stagedFiles());
         }
     }
@@ -145,9 +146,9 @@ final class ImageUploadValidatorTest extends TestCase
         self::assertSame([], $this->stagedFiles());
     }
 
-    public function testRejectsMismatchedGenericUploadBeforeItsStorageDirectoryIsCreated(): void
+    public function testRejectsMismatchedGenericUploadWithoutLeavingWorkOrFinalFiles(): void
     {
-        $detector = new CountingMimeTypeDetector(MimeType::fromString('application/pdf'));
+        $detector = new ImageCountingMimeTypeDetector(MimeType::fromString('application/pdf'));
         $fileValidator = new FileUploadValidator(
             new ImageUploadValidatorTranslatorStub(),
             $detector,
@@ -179,14 +180,14 @@ final class ImageUploadValidatorTest extends TestCase
             );
             self::fail('The mismatched extension must be rejected before storage.');
         } catch (UploadValidationException) {
-            self::assertDirectoryDoesNotExist($targetDirectory);
+            self::assertSame([], $this->uploadFiles('files'));
             self::assertSame(1, $detector->calls);
         }
     }
 
     private function assertMimeMismatchDoesNotMoveTheUpload(bool $reencode): void
     {
-        $detector = new CountingMimeTypeDetector(MimeType::fromString('image/jpeg'));
+        $detector = new ImageCountingMimeTypeDetector(MimeType::fromString('image/jpeg'));
         $fileValidator = new FileUploadValidator(
             new ImageUploadValidatorTranslatorStub(),
             $detector,
@@ -212,11 +213,11 @@ final class ImageUploadValidatorTest extends TestCase
         } catch (UploadValidationException) {
             self::assertSame(0, $upload->moveCalls);
             self::assertSame(1, $detector->calls);
-            self::assertDirectoryDoesNotExist($this->basePath . '/storage/uploads/images');
+            self::assertSame([], $this->uploadFiles('images'));
         }
     }
 
-    private function imageValidator(CountingMimeTypeDetector $detector): ImageUploadValidator
+    private function imageValidator(ImageCountingMimeTypeDetector $detector): ImageUploadValidator
     {
         $translator = new ImageUploadValidatorTranslatorStub();
         $fileValidator = new FileUploadValidator(
@@ -333,6 +334,26 @@ final class ImageUploadValidatorTest extends TestCase
         return $files === false ? [] : $files;
     }
 
+    /**
+     * @return list<string>
+     */
+    private function uploadFiles(string $directory): array
+    {
+        $root = $this->basePath . '/storage/uploads/' . $directory;
+        if (!is_dir($root)) {
+            return [];
+        }
+
+        $files = [];
+        foreach ($this->filesystem()->tree($root, true) as $entry) {
+            if ($entry->isFile()) {
+                $files[] = $entry->getPathname();
+            }
+        }
+
+        return $files;
+    }
+
     private function storage(): UploadStorage
     {
         $filesystem = $this->filesystem();
@@ -427,6 +448,23 @@ final class RecordingUploadedFile implements UploadedFileInterface
     public function getClientMediaType(): string
     {
         return 'application/octet-stream';
+    }
+}
+
+final class ImageCountingMimeTypeDetector implements MimeTypeDetectorInterface
+{
+    public int $calls = 0;
+
+    public function __construct(private readonly MimeType $mime)
+    {
+    }
+
+    public function detect(string $path): MimeType
+    {
+        unset($path);
+        ++$this->calls;
+
+        return $this->mime;
     }
 }
 

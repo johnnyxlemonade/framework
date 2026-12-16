@@ -92,6 +92,7 @@ final class ChunkUploadServiceTest extends TestCase
             $factory,
             $storage,
             $uploadService,
+            $pathPolicy,
         );
     }
 
@@ -125,7 +126,6 @@ final class ChunkUploadServiceTest extends TestCase
         self::assertSame(1024, $config->maxChunksPerSession());
         self::assertSame(16 * 1024, $config->maxContextBytes());
         self::assertSame(24 * 3600, $config->stagingOrphanTtlSeconds());
-        self::assertSame(128, $config->cleanupBatchSize());
     }
 
     public function testOversizedStartDoesNotCreateTemporaryData(): void
@@ -145,6 +145,24 @@ final class ChunkUploadServiceTest extends TestCase
         $session = $this->service->append($session->uploadId(), 0, Stream::create('abcd'));
 
         self::assertSame(4, $session->currentOffset());
+        self::assertSame(0, $session->lastChunkOffset());
+        self::assertSame(
+            substr(basename($session->payloadStoragePath()), 0, -5),
+            $session->publicationToken(),
+        );
+
+        $metadataPath = $this->store->root()
+            . DIRECTORY_SEPARATOR
+            . substr($session->uploadId(), 0, 2)
+            . DIRECTORY_SEPARATOR
+            . $session->uploadId()
+            . DIRECTORY_SEPARATOR
+            . 'meta.json';
+        $metadata = json_decode((string) file_get_contents($metadataPath), true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($metadata);
+        self::assertArrayNotHasKey('publication_token', $metadata);
+        self::assertArrayNotHasKey('last_chunk_offset', $metadata);
+        self::assertSame($session->payloadStoragePath(), $metadata['payload_storage_path'] ?? null);
 
         $this->expectException(UploadValidationException::class);
         $this->service->append($session->uploadId(), 4, Stream::create('abcde'));
@@ -168,7 +186,19 @@ final class ChunkUploadServiceTest extends TestCase
         self::assertSame(6, $retried->currentOffset());
     }
 
-    public function testCompleteUsesTheExistingFilePipelineAndRemovesSession(): void
+    public function testAppendRecoversBytesWrittenBeforeMetadataPublication(): void
+    {
+        $session = $this->service->start('file', 'shared', 'note.txt', 6);
+        $session = $this->service->append($session->uploadId(), 0, Stream::create('abcd'));
+        file_put_contents($this->store->payloadPath($session->uploadId()), 'stale', FILE_APPEND);
+
+        $recovered = $this->service->append($session->uploadId(), 4, Stream::create('ef'));
+
+        self::assertSame(6, $recovered->currentOffset());
+        self::assertSame('abcdef', file_get_contents($this->store->payloadPath($session->uploadId())));
+    }
+
+    public function testCompleteUsesTheExistingFilePipelineAndRetainsConfirmedReceipt(): void
     {
         $session = $this->service->start('file', 'shared', 'note.txt', 5);
         $session = $this->service->append($session->uploadId(), 0, Stream::create('hell'));
@@ -179,7 +209,8 @@ final class ChunkUploadServiceTest extends TestCase
         self::assertSame('text/plain', $uploaded->mimeType());
         self::assertSame(5, $uploaded->sizeBytes());
         self::assertFileExists($uploaded->storedPath());
-        self::assertNull($this->store->load($session->uploadId()));
+        $this->service->confirm($session->uploadId());
+        self::assertNotNull($this->store->load($session->uploadId())?->completion()?->confirmedAt());
         self::assertSame([], $this->stagedFiles());
     }
 
@@ -198,9 +229,26 @@ final class ChunkUploadServiceTest extends TestCase
         self::assertStringStartsNotWith($this->basePath . '/public/', $uploaded->storedPath());
 
         if (DIRECTORY_SEPARATOR !== '\\') {
-            self::assertSame(0600, fileperms($uploaded->storedPath()) & 0777);
+            self::assertSame(0400, fileperms($uploaded->storedPath()) & 0777);
             self::assertSame(0700, fileperms(dirname($uploaded->storedPath())) & 0777);
         }
+    }
+
+    public function testCompletionAndConfirmationAreIdempotentAfterResponseLoss(): void
+    {
+        $session = $this->service->start('file', 'shared', 'note.txt', 5);
+        $this->service->append($session->uploadId(), 0, Stream::create('hell'));
+        $this->service->append($session->uploadId(), 4, Stream::create('o'));
+
+        $first = $this->service->complete($session->uploadId());
+        $second = $this->service->complete($session->uploadId());
+        $this->service->confirm($session->uploadId());
+        $this->service->confirm($session->uploadId());
+
+        self::assertSame($first->storedPath(), $second->storedPath());
+        self::assertSame('hello', file_get_contents($second->storedPath()));
+        self::assertFileDoesNotExist($this->basePath . '/storage/uploads/' . $session->payloadStoragePath());
+        self::assertNotNull($this->store->load($session->uploadId())?->completion()?->confirmedAt());
     }
 
     public function testCompleteValidationFailureRemovesSession(): void
@@ -239,7 +287,8 @@ final class ChunkUploadServiceTest extends TestCase
         self::assertInstanceOf(\Lemonade\Framework\Upload\ValueObject\UploadedImage::class, $uploaded);
         self::assertSame(1, $uploaded->width());
         self::assertSame(1, $uploaded->height());
-        self::assertNull($this->store->load($session->uploadId()));
+        $this->service->confirm($session->uploadId());
+        self::assertNotNull($this->store->load($session->uploadId())?->completion()?->confirmedAt());
         self::assertSame([], $this->stagedFiles());
     }
 
@@ -255,6 +304,16 @@ final class ChunkUploadServiceTest extends TestCase
 
     public function testCleanupRemovesExpiredAndOldCorruptedSessionsOnly(): void
     {
+        $publicationToken = bin2hex(random_bytes(32));
+        $hash = hash('sha256', $publicationToken);
+        $payloadStoragePath = sprintf(
+            'files/%s/%s/%s/%s.part',
+            substr($hash, 0, 2),
+            substr($hash, 2, 2),
+            substr($hash, 4, 2),
+            $publicationToken,
+        );
+        mkdir(dirname($this->basePath . '/storage/uploads/' . $payloadStoragePath), 0700, true);
         $expired = new ChunkUploadSession(
             uploadId: str_repeat('a', 64),
             kind: 'file',
@@ -265,7 +324,7 @@ final class ChunkUploadServiceTest extends TestCase
             currentOffset: 0,
             createdAt: 1,
             expiresAt: 2,
-            publicationToken: bin2hex(random_bytes(32)),
+            payloadStoragePath: $payloadStoragePath,
             chunkCount: 0,
             maxChunks: 1024,
         );

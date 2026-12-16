@@ -23,7 +23,8 @@ final class DirectoryPathGeneratorTest extends TestCase
         $generator = new DirectoryPathGenerator();
         self::assertSame(3, substr_count(rtrim($generator->shard('../arbitrary key', 3), '/'), '/') + 1);
         self::assertNotSame($generator->shard('first'), $generator->shard('second'));
-        self::assertSame(8, substr_count(rtrim($generator->shard('default'), '/'), '/') + 1);
+        self::assertSame(3, substr_count(rtrim($generator->shard('default'), '/'), '/') + 1);
+        self::assertSame(8, substr_count(rtrim($generator->shard('historical', 8), '/'), '/') + 1);
         self::assertSame($generator->shard('42'), $generator->shard(42));
     }
 

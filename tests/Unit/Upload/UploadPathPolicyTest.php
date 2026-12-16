@@ -16,6 +16,7 @@ use Lemonade\Framework\Upload\Config\UploadConfigDefinition;
 use Lemonade\Framework\Upload\UploadPathPolicy;
 use Lemonade\Framework\Upload\UploadServiceProvider;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class UploadPathPolicyTest extends TestCase
@@ -66,12 +67,29 @@ final class UploadPathPolicyTest extends TestCase
         $this->policy($this->basePath);
     }
 
-    public function testRejectsStagingRootInsidePublicWebRoot(): void
+    #[DataProvider('invalidStoragePaths')]
+    public function testRejectsUnsafeDatabaseStoragePaths(string $path): void
     {
-        $this->expectException(LogicException::class);
-        $this->expectExceptionMessage('Upload staging must be outside the public web root.');
+        $this->expectException(InvalidArgumentException::class);
 
-        $this->policy($this->basePath . '/storage/writable/uploads/staging');
+        UploadPathPolicy::normalizeStoragePath($path);
+    }
+
+    /**
+     * @return iterable<string,array{string}>
+     */
+    public static function invalidStoragePaths(): iterable
+    {
+        yield 'absolute' => ['/images/file.jpg'];
+        yield 'traversal' => ['images/../file.jpg'];
+        yield 'dot' => ['images/./file.jpg'];
+        yield 'empty segment' => ['images//file.jpg'];
+        yield 'backslash' => ['images\\file.jpg'];
+        yield 'wrapper' => ['php://filter'];
+        yield 'colon' => ['images/a:b.jpg'];
+        yield 'control' => ["images/file\n.jpg"];
+        yield 'surrounding spaces' => [' images/file.jpg '];
+        yield 'work file' => ['images/abcdef0123456789abcdef0123456789.part'];
     }
 
     public function testRejectsChunkRootInsidePublicWebRoot(): void

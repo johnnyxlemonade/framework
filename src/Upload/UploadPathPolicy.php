@@ -25,16 +25,14 @@ use LogicException;
  */
 final readonly class UploadPathPolicy
 {
-    private const string STAGING_ROOT = 'uploads/staging';
     private const string CHUNK_ROOT = 'uploads/chunks';
 
     /**
-     * Validates the fixed upload, staging, and chunk roots once for this application context.
+     * Validates the fixed upload and chunk roots once for this application context.
      */
     public function __construct(private ApplicationContext $context)
     {
         $this->assertPrivateRootSeparated($this->root(), 'Private upload storage must be outside the public web root.');
-        $this->assertPrivateRootSeparated($this->stagingRoot(), 'Upload staging must be outside the public web root.');
         $this->assertPrivateRootSeparated($this->chunkRoot(), 'Chunk upload storage must be outside the public web root.');
     }
 
@@ -82,14 +80,6 @@ final readonly class UploadPathPolicy
     }
 
     /**
-     * Returns the private writable root used for immutable upload snapshots before validation and publication.
-     */
-    public function stagingRoot(): string
-    {
-        return $this->context->resolveWritablePath(self::STAGING_ROOT);
-    }
-
-    /**
      * Returns the private writable root used for incomplete chunk sessions.
      */
     public function chunkRoot(): string
@@ -121,6 +111,80 @@ final readonly class UploadPathPolicy
         $relativeDirectory = self::normalizeRelativeDirectory($relativeDirectory);
 
         return $this->context->uploadRelativePath($relativeDirectory);
+    }
+
+    /**
+     * Normalizes one database storage key relative to the private upload root.
+     */
+    public static function normalizeStoragePath(string $path): string
+    {
+        $normalized = self::normalizeStoragePathSyntax($path);
+        if (str_ends_with(basename($normalized), '.part')) {
+            throw new InvalidArgumentException('Persistent storage paths cannot reference upload work files.');
+        }
+
+        return $normalized;
+    }
+
+    /** @internal Chunk upload infrastructure only. */
+    public static function normalizeWorkStoragePath(string $path): string
+    {
+        $normalized = self::normalizeStoragePathSyntax($path);
+        if (preg_match('/^[a-f0-9]{32,64}(?:\.encoded)?\.part$/D', basename($normalized)) !== 1) {
+            throw new InvalidArgumentException('Upload work path must use a server-generated part filename.');
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Converts an application-storage-relative upload path to an upload-root-relative storage key.
+     */
+    public function storagePathFromStoredRelative(string $path): string
+    {
+        $path = self::normalizeRelativeDirectory($path);
+        $prefix = self::normalizeRelativeDirectory($this->context->uploadRelativePath()) . '/';
+
+        if (!str_starts_with($path, $prefix)) {
+            throw new InvalidArgumentException('Stored upload path must remain below the private upload root.');
+        }
+
+        return self::normalizeStoragePath(substr($path, strlen($prefix)));
+    }
+
+    /** @internal Chunk upload infrastructure only. */
+    public function workStoragePathFromStoredRelative(string $path): string
+    {
+        $path = self::normalizeRelativeDirectory($path);
+        $prefix = self::normalizeRelativeDirectory($this->context->uploadRelativePath()) . '/';
+
+        if (!str_starts_with($path, $prefix)) {
+            throw new InvalidArgumentException('Stored upload path must remain below the private upload root.');
+        }
+
+        return self::normalizeWorkStoragePath(substr($path, strlen($prefix)));
+    }
+
+    /**
+     * Resolves and validates one database storage key below the private upload root.
+     */
+    public function resolveStoragePath(string $path): string
+    {
+        $path = self::normalizeStoragePath($path);
+        $absolute = $this->targetDirectory($path);
+        $this->assertDirectoryContained($absolute, $this->root());
+
+        return $absolute;
+    }
+
+    /** @internal Chunk upload infrastructure only. */
+    public function resolveWorkStoragePath(string $path): string
+    {
+        $path = self::normalizeWorkStoragePath($path);
+        $absolute = $this->targetDirectory($path);
+        $this->assertDirectoryContained($absolute, $this->root());
+
+        return $absolute;
     }
 
     /**
@@ -173,6 +237,16 @@ final readonly class UploadPathPolicy
         }
 
         $this->assertNoSymbolicLinkComponents($directory, $configuredRoot);
+    }
+
+    private static function normalizeStoragePathSyntax(string $path): string
+    {
+        $normalized = self::normalizeRelativeDirectory($path);
+        if ($normalized !== $path) {
+            throw new InvalidArgumentException('Storage paths must already be normalized relative paths.');
+        }
+
+        return $normalized;
     }
 
     private function assertPrivateRootSeparated(string $privatePath, string $message): void
