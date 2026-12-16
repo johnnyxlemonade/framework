@@ -192,6 +192,18 @@
     "docs:api": "Regenerate local API documentation with Doctum."
   },
   "license": "Apache-2.0",
+  "authors": [
+    {
+      "name": "Johnny X. Lemonade",
+      "homepage": "https://github.com/johnnyxlemonade",
+      "role": "Maintainer"
+    },
+    {
+      "name": "Honza Mudrak",
+      "email": "honzamudrak@gmail.com",
+      "role": "Developer"
+    }
+  ],
   "support": {
     "email": "honzamudrak@gmail.com",
     "source": "https://github.com/johnnyxlemonade/framework",
