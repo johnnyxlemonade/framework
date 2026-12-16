@@ -34,6 +34,7 @@ final class CliKernelTest extends TestCase
         CliKernelLazyAlphaCommand::reset();
         CliKernelLazyZuluCommand::reset();
         CliKernelScopedCommand::reset();
+        CliKernelBootstrapFailureProbe::reset();
         $this->writeConfigFile(
             'Config.yaml',
             "shared:\n  - App\nhttp: []\ncli:\n  - Commands\n",
@@ -132,6 +133,27 @@ final class CliKernelTest extends TestCase
         self::assertSame(0, $kernel->handle(['bin/lemonade', '-h']));
         self::assertStringContainsString('Available commands:', $this->stdoutContents());
         self::assertStringContainsString('recorder', $this->stdoutContents());
+    }
+
+    public function testRouteBootstrapFailureIsFinalAndKeepsTheOriginalCliError(): void
+    {
+        $this->writeCommandsConfig([]);
+        $this->writeConfigFile(
+            'Routing.php',
+            "<?php\n\ndeclare(strict_types=1);\n\nuse Lemonade\\Framework\\Routing\\Router;\nuse Lemonade\\Framework\\Tests\\Unit\\Core\\CliKernelBootstrapFailureProbe;\n\nreturn static function (Router \$router): void {\n    unset(\$router);\n    CliKernelBootstrapFailureProbe::fail();\n};\n",
+        );
+        $kernel = $this->kernel();
+
+        $exitCodes = [
+            $kernel->handle(['bin/lemonade', 'list']),
+            $kernel->handle(['bin/lemonade', 'list']),
+        ];
+
+        $stderr = $this->stderrContents();
+        self::assertSame([1, 1], $exitCodes);
+        self::assertSame(2, substr_count($stderr, 'CLI error: CLI route registration failed'), $stderr);
+        self::assertStringNotContainsString('ContainerFrozenException', $stderr);
+        self::assertSame(1, CliKernelBootstrapFailureProbe::$attempts);
     }
 
     public function testUnknownCommandReturnsOne(): void
@@ -676,5 +698,24 @@ final class CliKernelScopedCommand implements CommandInterface
         $this->output->errorln('scoped stderr');
 
         return 29;
+    }
+}
+
+final class CliKernelBootstrapFailureProbe
+{
+    public static int $attempts = 0;
+    public static ?\RuntimeException $failure = null;
+
+    public static function reset(): void
+    {
+        self::$attempts = 0;
+        self::$failure = new \RuntimeException('CLI route registration failed');
+    }
+
+    public static function fail(): never
+    {
+        self::$attempts++;
+
+        throw self::$failure ?? new \RuntimeException('CLI route registration failed');
     }
 }

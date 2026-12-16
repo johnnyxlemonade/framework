@@ -21,6 +21,13 @@ use InvalidArgumentException;
  */
 final readonly class CommandDefinition
 {
+    /** @var list<string> */
+    public const array RESERVED_NAMES = [
+        'list',
+        '--help',
+        '-h',
+    ];
+
     /**
      * Creates a command definition after validating its name, implementation, and aliases.
      *
@@ -38,6 +45,12 @@ final readonly class CommandDefinition
         if (trim($name) === '') {
             throw new InvalidArgumentException('CLI command definition must define a non-empty name.');
         }
+        if (trim($name) !== $name) {
+            throw new InvalidArgumentException('CLI command definition name must not contain surrounding whitespace.');
+        }
+        if (in_array($name, self::RESERVED_NAMES, true)) {
+            throw new InvalidArgumentException(sprintf('CLI command definition name "%s" is reserved by the kernel.', $name));
+        }
 
         if (!class_exists($commandClass) || !is_subclass_of($commandClass, CommandInterface::class)) {
             throw new InvalidArgumentException(sprintf(
@@ -50,6 +63,12 @@ final readonly class CommandDefinition
         foreach ($aliases as $alias) {
             if (!is_string($alias) || trim($alias) === '') {
                 throw new InvalidArgumentException('CLI command definition aliases must be non-empty strings.');
+            }
+            if (trim($alias) !== $alias) {
+                throw new InvalidArgumentException('CLI command definition aliases must not contain surrounding whitespace.');
+            }
+            if (in_array($alias, self::RESERVED_NAMES, true)) {
+                throw new InvalidArgumentException(sprintf('CLI command definition alias "%s" is reserved by the kernel.', $alias));
             }
         }
     }

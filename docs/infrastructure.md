@@ -245,6 +245,12 @@ selection; `JobHandlerInvoker` creates the Job scope and resolves a class-string
 This separation is intentional: a legacy callable remains compatible, but is invoked directly and
 is not container-resolved.
 
+Configured transports are composed lazily on their first actual dispatch or `processNext()` use and
+then retained as singletons. Creating the bus or using `sync` does not connect to the database,
+validate queue tables or require the database transport's `APP_SECRET`. Selecting `database`
+performs the normal serializer, connection and schema validation and propagates its original failure;
+there is no fallback to `sync`.
+
 ```yaml
 module: queue
 config:
@@ -278,6 +284,11 @@ decide ownership. An expired delivery can be reserved again with a new token. Af
 `database.max_attempts` reservations (three by default), the next worker moves the job to failed
 storage without invoking its handler again.
 
+Database dequeue must start outside an existing application transaction on the shared connection.
+The transport rejects processing before it selects or reserves a job when such a transaction is
+active, preventing an outer rollback from restoring an already-handled delivery. Enqueue remains
+transactional and may intentionally commit or roll back with application data.
+
 Acknowledgement, failure, and renewal all require the job id, queue name, current owner token, and a
 lease that is still valid according to database time. Losing any of those conditions raises
 `QueueLeaseLostException`; the transport never falls back to an id-only update or delete. This fences
@@ -287,7 +298,9 @@ idempotent because a process can finish an external operation and then exit befo
 Class-string handlers whose work can outlive the configured lease may inject `QueueLeaseInterface`
 from their Job scope and call `renew()` between bounded work units. Renewal cannot revive an expired
 lease, and the framework does not run a background heartbeat or interrupt arbitrary PHP code.
-Configure a longer lease for a single blocking operation that cannot renew cooperatively.
+Each renewal sets expiry to database time plus the configured lease; repeated calls in one database
+second do not accumulate extra lease time. Configure a longer lease for a single blocking operation
+that cannot renew cooperatively.
 
 Database queues support native MySQL, PDO MySQL, and PDO SQLite. SQLite is intended for modest write
 concurrency because it serializes writers. Generic ODBC is rejected before queue use: its server-time
@@ -309,8 +322,9 @@ values through constructor injection.
 Malformed, oversized, unsigned, tampered, unknown, unsupported, and legacy PHP-serialized database
 payloads are never hydrated. After a worker wins the row reservation, such a poison message is moved
 transactionally to the failed-job table and removed from the active queue. The failed record preserves
-the original raw payload as opaque diagnostic data; the error description is bounded and never embeds
-the payload. Applications displaying failed payloads must continue to treat them as untrusted text.
+the original raw payload as opaque diagnostic data; the error description is valid UTF-8 bounded to
+2,048 bytes and never embeds the payload. Applications displaying failed payloads must continue to
+treat them as untrusted text.
 
 The database queue format is intentionally incompatible with queue rows created by earlier framework
 versions. Deploy it without automatic conversion:

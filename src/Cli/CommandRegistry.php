@@ -53,7 +53,7 @@ final class CommandRegistry
     {
         if ($command instanceof CommandInterface) {
             $this->registerDefinition(new CommandDefinition(
-                name: trim($command->name()),
+                name: $command->name(),
                 commandClass: $command::class,
                 description: $command->description(),
             ));

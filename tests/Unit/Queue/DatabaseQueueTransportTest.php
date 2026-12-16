@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Tests\Unit\Queue;
 
+use Lemonade\Framework\Container\Container;
 use Lemonade\Framework\Database\Connection\ConnectionInterface;
 use Lemonade\Framework\Database\Connection\DatabaseConfig;
 use Lemonade\Framework\Database\DatabaseDriverInterface;
@@ -20,7 +21,9 @@ use Lemonade\Framework\Queue\MessageCodecInterface;
 use Lemonade\Framework\Queue\MessageCodecRegistry;
 use Lemonade\Framework\Queue\MessageSerializer;
 use Lemonade\Framework\Queue\QueuedMessage;
+use Lemonade\Framework\Queue\QueueBus;
 use Lemonade\Framework\Queue\Transport\DatabaseQueueTransport;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class DatabaseQueueTransportTest extends TestCase
@@ -43,6 +46,74 @@ final class DatabaseQueueTransportTest extends TestCase
 
         self::assertSame(0, $this->countRows($connection, 'system_queue_job'));
         self::assertSame(0, $this->countRows($connection, 'system_queue_failed_job'));
+    }
+
+    public function testQueueProcessingRejectsAnActiveApplicationTransactionBeforeHandlingOrReservation(): void
+    {
+        [$connection, $transport] = $this->transport();
+        $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('transaction-guard')));
+        $handled = 0;
+        $bus = new QueueBus(
+            container: new Container(),
+            transports: ['database' => $transport],
+            defaultTransport: 'database',
+        );
+        $bus->addHandler(DatabaseTransportMessage::class, static function () use (&$handled): void {
+            $handled++;
+        });
+        $caught = null;
+
+        $connection->beginTransaction();
+        try {
+            $bus->processNext();
+        } catch (\LogicException $exception) {
+            $caught = $exception;
+        } finally {
+            if ($connection->inTransaction()) {
+                $connection->rollBack();
+            }
+        }
+
+        self::assertInstanceOf(\LogicException::class, $caught);
+        self::assertSame(0, $handled);
+        $row = $connection->select(
+            'SELECT attempts, reserved_at, reservation_token, reserved_until FROM system_queue_job',
+        )[0];
+        self::assertSame(0, (int) $row['attempts']);
+        self::assertNull($row['reserved_at']);
+        self::assertNull($row['reservation_token']);
+        self::assertNull($row['reserved_until']);
+    }
+
+    public function testTransactionalEnqueueIsRolledBackWithTheApplicationTransaction(): void
+    {
+        [$connection, $transport] = $this->transport();
+
+        $connection->beginTransaction();
+        $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('transactional-enqueue')));
+        self::assertSame(1, $this->countRows($connection, 'system_queue_job'));
+        $connection->rollBack();
+
+        self::assertSame(0, $this->countRows($connection, 'system_queue_job'));
+    }
+
+    public function testQueueProcessingOutsideTransactionStillRunsAndAcknowledgesTheJob(): void
+    {
+        [$connection, $transport] = $this->transport();
+        $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('outside-transaction')));
+        $handled = 0;
+        $bus = new QueueBus(
+            container: new Container(),
+            transports: ['database' => $transport],
+            defaultTransport: 'database',
+        );
+        $bus->addHandler(DatabaseTransportMessage::class, static function () use (&$handled): void {
+            $handled++;
+        });
+
+        self::assertTrue($bus->processNext());
+        self::assertSame(1, $handled);
+        self::assertSame(0, $this->countRows($connection, 'system_queue_job'));
     }
 
     public function testReservationStoresRandomOwnerTokenAndDatabaseTimedLease(): void
@@ -167,12 +238,34 @@ final class DatabaseQueueTransportTest extends TestCase
         $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('renew')));
         $delivery = $transport->dequeue('default');
         self::assertInstanceOf(QueuedMessage::class, $delivery);
+        $connection->statement(
+            "UPDATE system_queue_job SET reserved_until = CAST(strftime('%s', 'now') AS INTEGER) + 10",
+        );
         $before = (int) $connection->select('SELECT reserved_until FROM system_queue_job')[0]['reserved_until'];
 
         $renewedUntil = $transport->renew($delivery);
 
         self::assertGreaterThan($before, $renewedUntil);
         self::assertNull($other->dequeue('default'));
+    }
+
+    public function testRapidRenewalsStayBoundedByDatabaseTimeAndConfiguredLease(): void
+    {
+        [$connection, $transport] = $this->transport();
+        $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('rapid-renew')));
+        $delivery = $transport->dequeue('default');
+        self::assertInstanceOf(QueuedMessage::class, $delivery);
+
+        $renewedUntil = 0;
+        for ($renewal = 0; $renewal < 100; $renewal++) {
+            $renewedUntil = $transport->renew($delivery);
+        }
+
+        $databaseNow = (int) $connection->select(
+            "SELECT CAST(strftime('%s', 'now') AS INTEGER) AS database_now",
+        )[0]['database_now'];
+        self::assertGreaterThan($databaseNow, $renewedUntil);
+        self::assertLessThanOrEqual($databaseNow + 300, $renewedUntil);
     }
 
     public function testMaximumAttemptsQuarantinesExpiredJobWithoutAnotherDelivery(): void
@@ -293,6 +386,38 @@ final class DatabaseQueueTransportTest extends TestCase
         self::assertSame($stored, $failed[0]['payload']);
         self::assertSame(2_048, strlen((string) $failed[0]['error_message']));
         self::assertSame(0, $this->countRows($connection, 'system_queue_job'));
+    }
+
+    #[DataProvider('failureDiagnosticProvider')]
+    public function testFailureDiagnosticRemainsValidUtf8WithinTheByteLimit(
+        string $error,
+        ?string $expected,
+    ): void {
+        [$connection, $transport] = $this->transport();
+        $transport->enqueue(new QueuedMessage(new DatabaseTransportMessage('diagnostic')));
+        $delivery = $transport->dequeue('default');
+        self::assertInstanceOf(QueuedMessage::class, $delivery);
+
+        $transport->fail($delivery, $error);
+
+        $stored = $connection->select('SELECT error_message FROM system_queue_failed_job')[0]['error_message'];
+        self::assertIsString($stored);
+        self::assertLessThanOrEqual(2_048, strlen($stored));
+        self::assertTrue(mb_check_encoding($stored, 'UTF-8'));
+        if ($expected !== null) {
+            self::assertSame($expected, $stored);
+        }
+        self::assertSame(0, $this->countRows($connection, 'system_queue_job'));
+    }
+
+    /** @return iterable<string, array{string, string|null}> */
+    public static function failureDiagnosticProvider(): iterable
+    {
+        yield 'long ASCII' => [str_repeat('x', 4_096), str_repeat('x', 2_048)];
+        yield 'Czech character at byte boundary' => [str_repeat('a', 2_047) . 'č', str_repeat('a', 2_047)];
+        yield 'four-byte character at byte boundary' => [str_repeat('a', 2_046) . '😀', str_repeat('a', 2_046)];
+        yield 'invalid UTF-8' => [str_repeat('a', 2_047) . "\xC3", null];
+        yield 'empty diagnostic' => ['', ''];
     }
 
     public function testReservationPreventsASecondWorkerFromReceivingSameJob(): void

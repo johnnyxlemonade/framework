@@ -92,6 +92,10 @@ final readonly class DatabaseQueueTransport implements RenewableQueueTransportIn
      */
     public function dequeue(string $queue): ?QueuedMessage
     {
+        if ($this->connection->inTransaction()) {
+            throw new \LogicException('Database queue processing cannot start inside an active application transaction.');
+        }
+
         for ($claimAttempt = 0; $claimAttempt < self::MAX_CLAIM_ATTEMPTS; $claimAttempt++) {
             $candidate = $this->candidate($queue);
             if ($candidate === null) {
@@ -159,20 +163,17 @@ final readonly class DatabaseQueueTransport implements RenewableQueueTransportIn
     {
         [$id, $token] = $this->deliveryIdentity($message);
         $now = $this->nowExpression();
-        $updated = $this->connection->statement(
+        $this->connection->statement(
             sprintf(
-                'UPDATE %s SET reserved_until = CASE '
-                . 'WHEN reserved_until >= %s + ? THEN reserved_until + 1 ELSE %s + ? END, updated_at = %s '
+                'UPDATE %s SET reserved_until = %s + ?, updated_at = %s '
                 . 'WHERE id = ? AND queue_name = ? AND reservation_token = ? '
                 . 'AND reserved_at IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > %s',
                 $this->tableName($this->table),
                 $now,
                 $now,
                 $now,
-                $now,
             ),
             [
-                $this->leaseSeconds,
                 $this->leaseSeconds,
                 $id,
                 $message->queue(),
@@ -180,14 +181,12 @@ final readonly class DatabaseQueueTransport implements RenewableQueueTransportIn
             ],
         );
 
-        if ($updated !== 1) {
-            throw QueueLeaseLostException::forDelivery();
-        }
-
         $rows = $this->connection->select(
             sprintf(
-                'SELECT reserved_until FROM %s WHERE id = ? AND queue_name = ? AND reservation_token = ?',
+                'SELECT reserved_until FROM %s WHERE id = ? AND queue_name = ? AND reservation_token = ? '
+                . 'AND reserved_at IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > %s',
                 $this->tableName($this->table),
+                $now,
             ),
             [$id, $message->queue(), $token],
         );
@@ -427,7 +426,7 @@ final readonly class DatabaseQueueTransport implements RenewableQueueTransportIn
                 $queue,
                 $payload,
                 $attempts,
-                substr($error, 0, self::MAX_ERROR_BYTES),
+                mb_strcut(mb_scrub($error, 'UTF-8'), 0, self::MAX_ERROR_BYTES, 'UTF-8'),
             ],
         );
 

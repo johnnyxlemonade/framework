@@ -130,8 +130,8 @@ final readonly class QueueServiceProvider implements ServiceProviderInterface
             $transports = [];
             foreach ($transportNames as $name) {
                 $transports[$name] = match ($name) {
-                    'sync' => $container->get(SyncQueueTransport::class),
-                    'database' => $container->get(DatabaseQueueTransport::class),
+                    'sync' => static fn(): QueueTransportInterface => $container->get(SyncQueueTransport::class),
+                    'database' => static fn(): QueueTransportInterface => $container->get(DatabaseQueueTransport::class),
                     default => throw new \LogicException(sprintf(
                         'Queue transport "%s" passed runtime configuration validation unexpectedly.',
                         $name,

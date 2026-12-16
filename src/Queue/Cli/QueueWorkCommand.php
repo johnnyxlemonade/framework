@@ -76,10 +76,6 @@ final class QueueWorkCommand implements CommandInterface
                 continue;
             }
 
-            if ($max > 0 && $processed >= $max) {
-                break;
-            }
-
             usleep($sleepMs * 1000);
         }
 

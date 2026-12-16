@@ -8,6 +8,7 @@ use Lemonade\Framework\Cli\CommandDefinition;
 use Lemonade\Framework\Cli\CommandInterface;
 use Lemonade\Framework\Cli\CommandRegistry;
 use Lemonade\Framework\Container\Container;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -105,6 +106,78 @@ final class CommandRegistryTest extends TestCase
         $registry->registerDefinition(new CommandDefinition('alpha', RegistryLazyZuluCommand::class, 'Duplicate alpha'));
     }
 
+    #[DataProvider('reservedNameProvider')]
+    public function testDefinitionRejectsReservedPrimaryName(string $name): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('reserved');
+
+        new CommandDefinition($name, RegistryLazyAlphaCommand::class, 'Reserved command');
+    }
+
+    #[DataProvider('reservedNameProvider')]
+    public function testDefinitionRejectsReservedAlias(string $alias): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('reserved');
+
+        new CommandDefinition('alpha', RegistryLazyAlphaCommand::class, 'Reserved alias', [$alias]);
+    }
+
+    #[DataProvider('surroundingWhitespaceProvider')]
+    public function testDefinitionRejectsNamesWithSurroundingWhitespace(string $name): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('surrounding whitespace');
+
+        new CommandDefinition($name, RegistryLazyAlphaCommand::class, 'Whitespace command');
+    }
+
+    #[DataProvider('surroundingWhitespaceProvider')]
+    public function testDefinitionRejectsAliasesWithSurroundingWhitespace(string $alias): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('surrounding whitespace');
+
+        new CommandDefinition('alpha', RegistryLazyAlphaCommand::class, 'Whitespace alias', [$alias]);
+    }
+
+    public function testReservedNamesRemainCaseSensitive(): void
+    {
+        $definition = new CommandDefinition('List', RegistryLazyAlphaCommand::class, 'Case-sensitive command');
+
+        self::assertSame('List', $definition->name);
+    }
+
+    public function testFailedAliasRegistrationDoesNotLeaveThePrimaryNameRegistered(): void
+    {
+        $registry = new CommandRegistry(new Container());
+        $registry->registerDefinition($this->alphaDefinition());
+
+        try {
+            $registry->registerDefinition(new CommandDefinition(
+                'beta',
+                RegistryLazyZuluCommand::class,
+                'Conflicting alias',
+                ['alpha'],
+            ));
+            self::fail('Expected duplicate alias registration to fail.');
+        } catch (RuntimeException) {
+            self::assertFalse($registry->has('beta'));
+            self::assertTrue($registry->has('alpha'));
+        }
+    }
+
+    public function testLegacyObjectRegistrationRejectsWhitespaceInsteadOfNormalizingIt(): void
+    {
+        $registry = new CommandRegistry(new Container());
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('surrounding whitespace');
+
+        $registry->register(new RegistryWhitespaceCommand());
+    }
+
     public function testDefinitionRejectsMissingCommandClassAtRegistration(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -121,6 +194,29 @@ final class CommandRegistryTest extends TestCase
         $this->expectExceptionMessage('must define a non-empty name');
 
         new CommandDefinition('', RegistryLazyAlphaCommand::class, 'Missing name');
+    }
+
+    public function testDefinitionRejectsEmptyAlias(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('non-empty strings');
+
+        new CommandDefinition('alpha', RegistryLazyAlphaCommand::class, 'Empty alias', ['']);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function reservedNameProvider(): iterable
+    {
+        yield 'list' => ['list'];
+        yield 'long help option' => ['--help'];
+        yield 'short help option' => ['-h'];
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function surroundingWhitespaceProvider(): iterable
+    {
+        yield 'leading whitespace' => [' alpha'];
+        yield 'trailing whitespace' => ['alpha '];
     }
 
     private function alphaDefinition(): CommandDefinition
@@ -189,6 +285,24 @@ final class RegistryLegacyCommand implements CommandInterface
     public function description(): string
     {
         return 'Legacy command';
+    }
+
+    public function run(array $args): int
+    {
+        return 0;
+    }
+}
+
+final class RegistryWhitespaceCommand implements CommandInterface
+{
+    public function name(): string
+    {
+        return ' legacy ';
+    }
+
+    public function description(): string
+    {
+        return 'Invalid whitespace command';
     }
 
     public function run(array $args): int

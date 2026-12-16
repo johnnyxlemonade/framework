@@ -17,6 +17,7 @@ namespace Lemonade\Framework\Core;
 use Lemonade\Framework\Container\ContainerBuilderInterface;
 use Lemonade\Framework\Container\ContainerInterface;
 use LogicException;
+use Throwable;
 
 /** @internal Coordinates definition registration, legacy registration and runtime booting. */
 final class ServiceProviderLifecycle
@@ -25,6 +26,8 @@ final class ServiceProviderLifecycle
     private array $bootableProviders = [];
 
     private int $bootedProviders = 0;
+
+    private ?Throwable $failure = null;
 
     private readonly ContainerBuilderInterface $builder;
 
@@ -48,26 +51,37 @@ final class ServiceProviderLifecycle
 
     public function registerPlan(ProviderLifecyclePlan $plan): void
     {
-        foreach ($plan->providers() as $provider) {
-            if (!self::supports($provider)) {
-                throw new LogicException(sprintf(
-                    'Service provider "%s" must implement %s, %s or %s.',
-                    $provider::class,
-                    ServiceProviderInterface::class,
-                    DefinitionServiceProviderInterface::class,
-                    BootableServiceProviderInterface::class,
-                ));
+        $this->rethrowFailure();
+        $registrationClosed = $this->builder->isFrozen();
+
+        try {
+            foreach ($plan->providers() as $provider) {
+                if (!self::supports($provider)) {
+                    throw new LogicException(sprintf(
+                        'Service provider "%s" must implement %s, %s or %s.',
+                        $provider::class,
+                        ServiceProviderInterface::class,
+                        DefinitionServiceProviderInterface::class,
+                        BootableServiceProviderInterface::class,
+                    ));
+                }
+
+                if ($provider instanceof DefinitionServiceProviderInterface) {
+                    $provider->register($this->builder);
+                } elseif ($provider instanceof ServiceProviderInterface) {
+                    $provider->register($this->builder);
+                }
+
+                if ($provider instanceof BootableServiceProviderInterface) {
+                    $this->bootableProviders[] = $provider;
+                }
+            }
+        } catch (Throwable $exception) {
+            if ($registrationClosed) {
+                throw $exception;
             }
 
-            if ($provider instanceof DefinitionServiceProviderInterface) {
-                $provider->register($this->builder);
-            } elseif ($provider instanceof ServiceProviderInterface) {
-                $provider->register($this->builder);
-            }
-
-            if ($provider instanceof BootableServiceProviderInterface) {
-                $this->bootableProviders[] = $provider;
-            }
+            $this->fail($exception);
         }
     }
 
@@ -76,15 +90,20 @@ final class ServiceProviderLifecycle
      */
     public function boot(): void
     {
-        $this->builder->freeze();
+        $this->rethrowFailure();
 
-        $count = count($this->bootableProviders);
+        try {
+            $this->builder->freeze();
 
-        for ($index = $this->bootedProviders; $index < $count; $index++) {
-            $this->bootableProviders[$index]->boot($this->container);
+            $count = count($this->bootableProviders);
+
+            for ($index = $this->bootedProviders; $index < $count; $index++) {
+                $this->bootableProviders[$index]->boot($this->container);
+                $this->bootedProviders = $index + 1;
+            }
+        } catch (Throwable $exception) {
+            $this->fail($exception);
         }
-
-        $this->bootedProviders = $count;
     }
 
     public static function supports(object|string $provider): bool
@@ -92,5 +111,19 @@ final class ServiceProviderLifecycle
         return is_a($provider, ServiceProviderInterface::class, true)
             || is_a($provider, DefinitionServiceProviderInterface::class, true)
             || is_a($provider, BootableServiceProviderInterface::class, true);
+    }
+
+    private function rethrowFailure(): void
+    {
+        if ($this->failure !== null) {
+            throw $this->failure;
+        }
+    }
+
+    private function fail(Throwable $exception): never
+    {
+        $this->failure ??= $exception;
+
+        throw $this->failure;
     }
 }

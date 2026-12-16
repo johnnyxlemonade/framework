@@ -46,6 +46,7 @@ final class KernelTest extends TestCase
         $this->root = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'lemonade-kernel-' . uniqid('', true);
         mkdir($this->root . DIRECTORY_SEPARATOR . 'public', 0775, true);
         KernelRequestContextCaptureMiddleware::reset();
+        KernelBootstrapFailureProbe::reset();
         $this->writeDefaultConfigFiles();
     }
 
@@ -190,6 +191,25 @@ final class KernelTest extends TestCase
 
         $response = $kernel->run(new ServerRequest('GET', '/missing'));
         self::assertSame(404, $response->getStatusCode());
+    }
+
+    public function testRouteBootstrapFailureIsFinalAndKeepsTheOriginalHttpError(): void
+    {
+        $this->writeConfigFile(
+            'Routing.php',
+            "<?php\n\ndeclare(strict_types=1);\n\nuse Lemonade\\Framework\\Routing\\Router;\nuse Lemonade\\Framework\\Tests\\Unit\\Core\\KernelBootstrapFailureProbe;\n\nreturn static function (Router \$router): void {\n    unset(\$router);\n    KernelBootstrapFailureProbe::fail();\n};\n",
+        );
+        $kernel = $this->kernel(true, Environment::Development);
+
+        $first = $kernel->run(new ServerRequest('GET', '/anything'));
+        $second = $kernel->run(new ServerRequest('GET', '/anything'));
+
+        self::assertSame(500, $first->getStatusCode());
+        self::assertSame(500, $second->getStatusCode());
+        self::assertStringContainsString('route registration failed', (string) $first->getBody());
+        self::assertStringContainsString('route registration failed', (string) $second->getBody());
+        self::assertStringNotContainsString('ContainerFrozenException', (string) $second->getBody());
+        self::assertSame(1, KernelBootstrapFailureProbe::$attempts);
     }
 
     public function testBootstrapRegistersHttpMiddlewareServices(): void
@@ -757,11 +777,15 @@ final class KernelTest extends TestCase
     {
         $this->writeRequestScopeThrowingRouting();
         \App\Controllers\RequestScopeThrowingController::$container = null;
+        \App\Controllers\RequestScopeThrowingController::$calls = 0;
         $kernel = $this->kernel(false);
 
-        $response = $kernel->run(new ServerRequest('GET', '/request-scope-throw'));
+        $first = $kernel->run(new ServerRequest('GET', '/request-scope-throw'));
+        $second = $kernel->run(new ServerRequest('GET', '/request-scope-throw'));
 
-        self::assertSame(500, $response->getStatusCode());
+        self::assertSame(500, $first->getStatusCode());
+        self::assertSame(500, $second->getStatusCode());
+        self::assertSame(2, \App\Controllers\RequestScopeThrowingController::$calls);
         $scope = \App\Controllers\RequestScopeThrowingController::$container;
         self::assertInstanceOf(ScopedContainerInterface::class, $scope);
 
@@ -1101,6 +1125,7 @@ final class RequestScopeKernelController
 final class RequestScopeThrowingController
 {
     public static ?\Lemonade\Framework\Container\ContainerInterface $container = null;
+    public static int $calls = 0;
 
     public function __construct(\Lemonade\Framework\Container\ContainerInterface $container)
     {
@@ -1109,6 +1134,8 @@ final class RequestScopeThrowingController
 
     public function index(): never
     {
+        self::$calls++;
+
         throw new \RuntimeException('Request scope controller failure.');
     }
 }
@@ -1127,6 +1154,25 @@ final class BaseUrlKernelSupportController
 }
 
 namespace Lemonade\Framework\Tests\Unit\Core;
+
+final class KernelBootstrapFailureProbe
+{
+    public static int $attempts = 0;
+    public static ?\RuntimeException $failure = null;
+
+    public static function reset(): void
+    {
+        self::$attempts = 0;
+        self::$failure = new \RuntimeException('route registration failed');
+    }
+
+    public static function fail(): never
+    {
+        self::$attempts++;
+
+        throw self::$failure ?? new \RuntimeException('route registration failed');
+    }
+}
 
 final class KernelScopeTrackingContainer implements \Lemonade\Framework\Container\ContainerInterface, \Lemonade\Framework\Container\ContainerBuilderInterface, \Lemonade\Framework\Container\ScopeFactoryInterface
 {

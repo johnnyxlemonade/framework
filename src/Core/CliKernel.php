@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Core;
 
+use Lemonade\Framework\Cli\CommandDefinition;
 use Lemonade\Framework\Cli\CommandInvoker;
 use Lemonade\Framework\Cli\CommandOutput;
 use Lemonade\Framework\Cli\CommandRegistry;
@@ -36,7 +37,6 @@ use Throwable;
  */
 final class CliKernel
 {
-    private bool $booted = false;
     private readonly ApplicationBootstrapper $bootstrapper;
     private ?CommandRegistry $commandRegistry = null;
     /** @var resource */
@@ -104,7 +104,7 @@ final class CliKernel
             $commandName = isset($argv[1]) ? trim($argv[1]) : 'list';
             $args = array_slice($argv, 2);
 
-            if ($commandName === '' || $commandName === 'list' || $commandName === '--help' || $commandName === '-h') {
+            if ($commandName === '' || in_array($commandName, CommandDefinition::RESERVED_NAMES, true)) {
                 $this->printCommandList($registry);
 
                 return 0;
@@ -143,21 +143,15 @@ final class CliKernel
     /**
      * Bootstraps the CLI application once for the current kernel instance.
      *
-     * The bootstrap is idempotent. It loads CLI configuration files, applies
+     * The bootstrap is idempotent after success and preserves the original exception after failure.
+     * It loads CLI configuration files, applies
      * runtime application configuration, registers core diagnostics, registers
      * the console service provider together with common and configured
-     * providers, registers the routing file when present, and marks the kernel
-     * as booted.
+     * providers, and registers the routing file when present.
      */
     public function bootstrap(): void
     {
-        if ($this->booted) {
-            return;
-        }
-
         $this->bootstrapper->bootstrap(BootstrapEntrypoint::Cli);
-
-        $this->booted = true;
     }
 
     private function buildCommandRegistry(): CommandRegistry

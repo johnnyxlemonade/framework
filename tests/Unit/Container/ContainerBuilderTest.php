@@ -60,6 +60,46 @@ final class ContainerBuilderTest extends TestCase
         }
     }
 
+    public function testFrozenBuilderRejectsEveryPublicDefinitionMutationDirectly(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->singleton('service', ContainerBuilderTestService::class);
+        $builder->freeze();
+
+        foreach ([
+            static fn() => $builder->set('set', ContainerBuilderTestService::class),
+            static fn() => $builder->transient('transient', ContainerBuilderTestService::class),
+            static fn() => $builder->singleton('singleton', ContainerBuilderTestService::class),
+            static fn() => $builder->scoped('scoped', ContainerBuilderTestService::class),
+            static fn() => $builder->instance('instance', new \stdClass()),
+            static fn() => $builder->alias('alias', 'service'),
+            static fn() => $builder->decorate('service', static fn($runtime, $service) => $service),
+            static fn() => $builder->when(ContainerBuilderTestService::class),
+            static fn() => $builder->tag('service', 'extension'),
+        ] as $mutate) {
+            try {
+                $mutate();
+                self::fail('Frozen builder accepted a definition mutation.');
+            } catch (ContainerFrozenException) {
+                self::addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testFrozenBuilderRejectsSingletonTaggedBeforeAnyPartialMutation(): void
+    {
+        $builder = new ContainerBuilder();
+        $builder->freeze();
+
+        try {
+            $builder->singletonTagged('late.service', ContainerBuilderTestService::class, 'late.extension');
+            self::fail('Frozen builder accepted a tagged singleton.');
+        } catch (ContainerFrozenException) {
+            self::assertFalse($builder->hasDefinition('late.service'));
+            self::assertSame([], $builder->compile()->taggedServiceIds('late.extension'));
+        }
+    }
+
     public function testCompilePreservesDefinitionTargetsAndLifetimes(): void
     {
         $builder = new ContainerBuilder();
@@ -87,6 +127,26 @@ final class ContainerBuilderTest extends TestCase
         self::assertInstanceOf(FactoryTarget::class, $factory->target);
         self::assertInstanceOf(InstanceTarget::class, $instanceDefinition->target);
         self::assertSame(ServiceLifetime::Singleton, $instanceDefinition->lifetime);
+    }
+
+    public function testExistingObjectKeepsSingletonCompatibilityForEveryRegistrationMethod(): void
+    {
+        $builder = new ContainerBuilder();
+        $instance = new \stdClass();
+        $builder->set('set.object', $instance);
+        $builder->transient('transient.object', $instance);
+        $builder->scoped('scoped.object', $instance);
+        $builder->singleton('singleton.object', $instance);
+        $builder->instance('instance.object', $instance);
+
+        $plan = $builder->compile();
+
+        foreach (['set.object', 'transient.object', 'scoped.object', 'singleton.object', 'instance.object'] as $id) {
+            $definition = $plan->definition($id);
+            self::assertNotNull($definition);
+            self::assertInstanceOf(InstanceTarget::class, $definition->target);
+            self::assertSame(ServiceLifetime::Singleton, $definition->lifetime);
+        }
     }
 
     public function testCompiledPlanPreservesTagDeclarationOrder(): void

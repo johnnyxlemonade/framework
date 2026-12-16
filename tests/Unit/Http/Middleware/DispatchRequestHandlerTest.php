@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Lemonade\Framework\Tests\Unit\Http\Middleware;
 
 use Lemonade\Framework\Container\Container;
+use Lemonade\Framework\Container\ContainerInterface;
 use Lemonade\Framework\Container\ScopeKind;
 use Lemonade\Framework\Core\ControllerResolver;
+use Lemonade\Framework\Core\Http\RequestData;
 use Lemonade\Framework\Http\Middleware\DispatchRequestHandler;
 use Lemonade\Framework\Http\Middleware\MiddlewarePipeline;
 use Lemonade\Framework\Http\Middleware\MiddlewareResolver;
@@ -30,6 +32,12 @@ final class DispatchRequestHandlerTest extends TestCase
         DispatchContextController::$match = null;
         DispatchContextController::$request = null;
         GlobalRouteContextMiddleware::$match = null;
+        DispatchRequestIdentityController::$constructorRequests = [];
+        DispatchRequestIdentityController::$actionRequests = [];
+        DispatchRequestIdentityController::$requestDataRequests = [];
+        DispatchRequestDataController::$requestData = null;
+        DispatchRequestDataController::$actionRequest = null;
+        RequestDataResolvingMiddleware::$resolvedData = null;
     }
 
     public function testHandleResolvesRouteAndRunsRouteMiddlewareBeforeController(): void
@@ -160,6 +168,143 @@ final class DispatchRequestHandlerTest extends TestCase
         self::assertInstanceOf(RouteMatch::class, $matchedRequest->getAttribute(RouteRequestAttributes::MATCH));
     }
 
+    public function testRouteMiddlewareRequestIsIdenticalInControllerConstructorActionAndNewRequestData(): void
+    {
+        $container = $this->buildContainer();
+        $scope = $container->beginScope(ScopeKind::Request);
+        $originalRequest = (new Psr17Factory())
+            ->createServerRequest('GET', '/request-identity')
+            ->withHeader('X-Request-Id', 'route-request');
+        $scope->bindScopedInstance(ServerRequestInterface::class, $originalRequest);
+        $router = new Router();
+        $router->get(
+            '/request-identity',
+            \Lemonade\Framework\Routing\ControllerAction::for(DispatchRequestIdentityController::class, 'show'),
+        )->middleware(RouteRequestMutationMiddleware::class);
+        $handler = new DispatchRequestHandler(
+            router: $router,
+            resolver: new ControllerResolver($scope),
+            middlewareResolver: new MiddlewareResolver($scope),
+            scope: $scope,
+        );
+
+        $handler->handle($originalRequest);
+
+        $constructorRequest = DispatchRequestIdentityController::$constructorRequests[0] ?? null;
+        $actionRequest = DispatchRequestIdentityController::$actionRequests[0] ?? null;
+        $requestDataRequest = DispatchRequestIdentityController::$requestDataRequests[0] ?? null;
+        self::assertInstanceOf(ServerRequestInterface::class, $constructorRequest);
+        self::assertSame($constructorRequest, $actionRequest);
+        self::assertSame($constructorRequest, $requestDataRequest);
+        self::assertSame('route-request', $constructorRequest->getAttribute('route.request_id'));
+        self::assertInstanceOf(RouteMatch::class, $constructorRequest->getAttribute(RouteRequestAttributes::MATCH));
+
+        $scope->close();
+    }
+
+    public function testGlobalMiddlewareRequestChangesReachTheMatchedControllerScope(): void
+    {
+        $container = $this->buildContainer();
+        $scope = $container->beginScope(ScopeKind::Request);
+        $originalRequest = (new Psr17Factory())->createServerRequest('GET', '/request-global');
+        $scope->bindScopedInstance(ServerRequestInterface::class, $originalRequest);
+        $router = new Router();
+        $router->get(
+            '/request-global',
+            \Lemonade\Framework\Routing\ControllerAction::for(DispatchRequestIdentityController::class, 'show'),
+        );
+        $dispatch = new DispatchRequestHandler(
+            router: $router,
+            resolver: new ControllerResolver($scope),
+            middlewareResolver: new MiddlewareResolver($scope),
+            scope: $scope,
+        );
+
+        MiddlewarePipeline::create([new GlobalRequestMutationMiddleware()], $dispatch)->handle($originalRequest);
+
+        $constructorRequest = DispatchRequestIdentityController::$constructorRequests[0] ?? null;
+        $actionRequest = DispatchRequestIdentityController::$actionRequests[0] ?? null;
+        self::assertInstanceOf(ServerRequestInterface::class, $constructorRequest);
+        self::assertSame($constructorRequest, $actionRequest);
+        self::assertTrue($constructorRequest->getAttribute('global.changed'));
+        self::assertInstanceOf(RouteMatch::class, $constructorRequest->getAttribute(RouteRequestAttributes::MATCH));
+
+        $scope->close();
+    }
+
+    public function testRequestDataCreatedBeforeRouteMutationRemainsAnExplicitSnapshot(): void
+    {
+        $container = $this->buildContainer();
+        $scope = $container->beginScope(ScopeKind::Request);
+        $originalRequest = (new Psr17Factory())->createServerRequest('GET', '/request-data-snapshot');
+        $scope->bindScopedInstance(ServerRequestInterface::class, $originalRequest);
+        $router = new Router();
+        $router->get(
+            '/request-data-snapshot',
+            \Lemonade\Framework\Routing\ControllerAction::for(DispatchRequestDataController::class, 'show'),
+        )->middleware(RequestDataResolvingMiddleware::class);
+        $handler = new DispatchRequestHandler(
+            router: $router,
+            resolver: new ControllerResolver($scope),
+            middlewareResolver: new MiddlewareResolver($scope),
+            scope: $scope,
+        );
+
+        $handler->handle($originalRequest);
+
+        $requestData = DispatchRequestDataController::$requestData;
+        $actionRequest = DispatchRequestDataController::$actionRequest;
+        self::assertInstanceOf(RequestData::class, $requestData);
+        self::assertSame(RequestDataResolvingMiddleware::$resolvedData, $requestData);
+        self::assertInstanceOf(ServerRequestInterface::class, $actionRequest);
+        self::assertNotSame($requestData->request(), $actionRequest);
+        self::assertNull($requestData->request()->getAttribute('route.request_data'));
+        self::assertTrue($actionRequest->getAttribute('route.request_data'));
+        self::assertInstanceOf(RouteMatch::class, $requestData->request()->getAttribute(RouteRequestAttributes::MATCH));
+
+        $scope->close();
+    }
+
+    public function testConsecutiveRequestScopesKeepFinalControllerRequestsIsolated(): void
+    {
+        $container = $this->buildContainer();
+        $router = new Router();
+        $router->get(
+            '/request-isolation',
+            \Lemonade\Framework\Routing\ControllerAction::for(DispatchRequestIdentityController::class, 'show'),
+        )->middleware(RouteRequestMutationMiddleware::class);
+
+        foreach (['first', 'second'] as $requestId) {
+            $scope = $container->beginScope(ScopeKind::Request);
+            $request = (new Psr17Factory())
+                ->createServerRequest('GET', '/request-isolation')
+                ->withHeader('X-Request-Id', $requestId);
+            $scope->bindScopedInstance(ServerRequestInterface::class, $request);
+            $handler = new DispatchRequestHandler(
+                router: $router,
+                resolver: new ControllerResolver($scope),
+                middlewareResolver: new MiddlewareResolver($scope),
+                scope: $scope,
+            );
+
+            $handler->handle($request);
+            $scope->close();
+        }
+
+        self::assertCount(2, DispatchRequestIdentityController::$constructorRequests);
+        self::assertNotSame(
+            DispatchRequestIdentityController::$constructorRequests[0],
+            DispatchRequestIdentityController::$constructorRequests[1],
+        );
+        self::assertSame(
+            ['first', 'second'],
+            array_map(
+                static fn(ServerRequestInterface $request): mixed => $request->getAttribute('route.request_id'),
+                DispatchRequestIdentityController::$constructorRequests,
+            ),
+        );
+    }
+
     public function testDispatchPathOverridesOnlyRouteMatchingAndPreservesTheOriginalRequestUri(): void
     {
         $router = new Router();
@@ -256,6 +401,12 @@ final class DispatchRequestHandlerTest extends TestCase
         $container->singleton(DispatchMiddlewareTwo::class, DispatchMiddlewareTwo::class);
         $container->singleton(DispatchTestController::class, DispatchTestController::class);
         $container->singleton(DispatchContextController::class, DispatchContextController::class);
+        $container->scoped(
+            RequestData::class,
+            static fn(ContainerInterface $container): RequestData => new RequestData(
+                $container->get(ServerRequestInterface::class),
+            ),
+        );
 
         return $container;
     }
@@ -348,6 +499,86 @@ final class GlobalRouteContextMiddleware implements MiddlewareInterface
         self::$match = $match instanceof RouteMatch ? $match : null;
 
         return $handler->handle($request);
+    }
+}
+
+final class RouteRequestMutationMiddleware implements MiddlewareInterface
+{
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        return $handler->handle($request->withAttribute(
+            'route.request_id',
+            $request->getHeaderLine('X-Request-Id'),
+        ));
+    }
+}
+
+final class GlobalRequestMutationMiddleware implements MiddlewareInterface
+{
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        return $handler->handle($request->withAttribute('global.changed', true));
+    }
+}
+
+final class RequestDataResolvingMiddleware implements MiddlewareInterface
+{
+    public static ?RequestData $resolvedData = null;
+
+    public function __construct(private readonly RequestData $requestData)
+    {
+    }
+
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        self::$resolvedData = $this->requestData;
+
+        return $handler->handle($request->withAttribute('route.request_data', true));
+    }
+}
+
+final class DispatchRequestIdentityController
+{
+    /** @var list<ServerRequestInterface> */
+    public static array $constructorRequests = [];
+
+    /** @var list<ServerRequestInterface> */
+    public static array $actionRequests = [];
+
+    /** @var list<ServerRequestInterface> */
+    public static array $requestDataRequests = [];
+
+    public function __construct(
+        ServerRequestInterface $request,
+        RequestData $requestData,
+    ) {
+        self::$constructorRequests[] = $request;
+        self::$requestDataRequests[] = $requestData->request();
+    }
+
+    public function show(ServerRequestInterface $request): ResponseInterface
+    {
+        self::$actionRequests[] = $request;
+
+        return (new Psr17Factory())->createResponse();
+    }
+}
+
+final class DispatchRequestDataController
+{
+    public static ?RequestData $requestData = null;
+    public static ?ServerRequestInterface $actionRequest = null;
+
+    public function __construct(RequestData $requestData)
+    {
+        self::$requestData = $requestData;
+    }
+
+    public function show(ServerRequestInterface $request): ResponseInterface
+    {
+        self::$actionRequest = $request;
+
+        return (new Psr17Factory())->createResponse();
     }
 }
 

@@ -123,9 +123,9 @@ For ordinary web routes, `DispatchRequestHandler` adds the immutable `RouteMatch
 `Lemonade\Framework\Routing\RouteRequestAttributes::MATCH` PSR-7 request attribute. For registered
 API routes, authorization obtains that match from the same `Router` earlier and the dispatch
 handler reuses the identical object after successful authorization. Middleware before API
-authorization must treat the attribute as absent; route middleware and the controller receive the
-same matched request instance. A non-matched request never reaches a controller with a route-match
-attribute.
+authorization must treat the attribute as absent. The controller constructor and action receive the
+same final matched request passed by the innermost route middleware, including immutable changes made
+by that middleware. A non-matched request never reaches a controller with a route-match attribute.
 
 Controller actions may return a PSR response directly. Scalar, stringable and `null` return values are normalized into HTML responses.
 

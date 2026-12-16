@@ -15,6 +15,8 @@ declare(strict_types=1);
 namespace Lemonade\Framework\Core;
 
 use Lemonade\Framework\Container\ContainerInterface;
+use Lemonade\Framework\Container\ScopedContainerInterface;
+use Lemonade\Framework\Container\ScopeKind;
 use Lemonade\Framework\Core\Controller\ControllerActionInspector;
 use Lemonade\Framework\Core\Controller\ControllerArgumentBinder;
 use Lemonade\Framework\Core\Controller\ControllerResultNormalizer;
@@ -57,8 +59,8 @@ final class ControllerResolver
     /**
      * Dispatches the matched controller action and normalizes its result to a PSR-7 response.
      *
-     * The current request is already bound into the active scope by the kernel.
-     * The resolver then reads the controller class, action, and route
+     * The resolver binds the final route-middleware request into the active scope,
+     * then reads the controller class, action, and route
      * parameters from the route match, resolves the controller through the
      * container, injects `ServerRequestInterface` action parameters directly, maps named
      * route parameters to action arguments, converts builtin `int`, `float`,
@@ -87,6 +89,13 @@ final class ControllerResolver
             throw new RuntimeException('Resolved controller class must be a non-empty string.');
         }
         /** @var non-empty-string $controllerClass */
+
+        if (
+            $this->container instanceof ScopedContainerInterface
+            && $this->container->kind() === ScopeKind::Request
+        ) {
+            $this->container->bindScopedInstance(ServerRequestInterface::class, $request);
+        }
 
         $this->diagnostics?->checkpoint(HttpCheckpoint::ControllerResolutionStarted);
         $controller = $this->container->get($controllerClass);

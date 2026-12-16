@@ -8,6 +8,7 @@ use Lemonade\Framework\Container\Container;
 use Lemonade\Framework\Container\ContainerBuilder;
 use Lemonade\Framework\Container\Exception\ContainerException;
 use Lemonade\Framework\Container\Exception\ServiceNotFoundException;
+use Lemonade\Framework\Container\ScopeKind;
 use PHPUnit\Framework\TestCase;
 
 interface TestContractInterface
@@ -66,6 +67,71 @@ final class NeedsDefaultScalarValue
 {
     public function __construct(
         public readonly string $name = 'default-name',
+    ) {}
+}
+
+interface DefaultObjectContract
+{
+    public function value(): int;
+
+    public function setValue(int $value): void;
+}
+
+final class MutableDefaultObject implements DefaultObjectContract
+{
+    public int $state = 0;
+
+    public function value(): int
+    {
+        return $this->state;
+    }
+
+    public function setValue(int $value): void
+    {
+        $this->state = $value;
+    }
+}
+
+final class CountingDefaultObject implements DefaultObjectContract
+{
+    public static int $instances = 0;
+
+    private int $state = 0;
+
+    public function __construct()
+    {
+        self::$instances++;
+    }
+
+    public function value(): int
+    {
+        return $this->state;
+    }
+
+    public function setValue(int $value): void
+    {
+        $this->state = $value;
+    }
+}
+
+final class NeedsDefaultObject
+{
+    public function __construct(
+        public readonly DefaultObjectContract $dependency = new MutableDefaultObject(),
+    ) {}
+}
+
+final class NeedsDefaultInterfaceObject
+{
+    public function __construct(
+        public readonly DefaultObjectContract $dependency = new MutableDefaultObject(),
+    ) {}
+}
+
+final class NeedsBoundInterfaceWithDefaultObject
+{
+    public function __construct(
+        public readonly DefaultObjectContract $dependency = new CountingDefaultObject(),
     ) {}
 }
 
@@ -185,6 +251,36 @@ final class ContainerTest extends TestCase
         $second = $container->get('singleton.object');
         self::assertInstanceOf(\stdClass::class, $second);
         self::assertSame('shared', $second->value);
+    }
+
+    public function testInstanceRegistrationReturnsTheExactExistingObject(): void
+    {
+        $container = new Container();
+        $instance = new \stdClass();
+        $container->instance('existing.instance', $instance);
+
+        self::assertSame(
+            [spl_object_id($instance), spl_object_id($instance)],
+            [
+                spl_object_id($container->get('existing.instance')),
+                spl_object_id($container->get('existing.instance')),
+            ],
+        );
+    }
+
+    public function testScopedFactoryCreatesOneInstancePerScope(): void
+    {
+        $container = new Container();
+        $container->scoped('scoped.factory', static fn(): \stdClass => new \stdClass());
+        $firstScope = $container->beginScope(ScopeKind::Request);
+        $secondScope = $container->beginScope(ScopeKind::Request);
+
+        $first = $firstScope->get('scoped.factory');
+        self::assertSame($first, $firstScope->get('scoped.factory'));
+        self::assertNotSame($first, $secondScope->get('scoped.factory'));
+
+        $firstScope->close();
+        $secondScope->close();
     }
 
     public function testExplicitlyBoundServiceCanBeTaggedAndResolved(): void
@@ -405,6 +501,140 @@ final class ContainerTest extends TestCase
         $resolved = $container->get(NeedsDefaultScalarValue::class);
 
         self::assertSame('default-name', $resolved->name);
+    }
+
+    public function testTransientConsumersReceiveDistinctDefaultObjects(): void
+    {
+        $container = new Container();
+
+        $first = $container->get(NeedsDefaultObject::class);
+        $second = $container->get(NeedsDefaultObject::class);
+
+        self::assertNotSame($first, $second);
+        self::assertNotSame($first->dependency, $second->dependency);
+    }
+
+    public function testMutableDefaultObjectStateIsIsolatedBetweenTransientConsumers(): void
+    {
+        $container = new Container();
+
+        $first = $container->get(NeedsDefaultObject::class);
+        $first->dependency->setValue(42);
+        $second = $container->get(NeedsDefaultObject::class);
+
+        self::assertSame(42, $first->dependency->value());
+        self::assertSame(0, $second->dependency->value());
+    }
+
+    public function testUnboundInterfaceReceivesDistinctDefaultImplementations(): void
+    {
+        $container = new Container();
+
+        $first = $container->get(NeedsDefaultInterfaceObject::class);
+        $second = $container->get(NeedsDefaultInterfaceObject::class);
+
+        self::assertInstanceOf(MutableDefaultObject::class, $first->dependency);
+        self::assertNotSame($first->dependency, $second->dependency);
+    }
+
+    public function testExplicitBindingTakesPrecedenceWithoutEvaluatingDefaultObject(): void
+    {
+        CountingDefaultObject::$instances = 0;
+        $container = new Container();
+        $bound = new MutableDefaultObject();
+        $container->singleton(DefaultObjectContract::class, $bound);
+
+        $resolved = $container->get(NeedsBoundInterfaceWithDefaultObject::class);
+
+        self::assertSame($bound, $resolved->dependency);
+        self::assertSame(0, CountingDefaultObject::$instances);
+    }
+
+    public function testSingletonConsumerRetainsItsDefaultObjectIdentity(): void
+    {
+        $container = new Container();
+        $container->singleton(NeedsDefaultObject::class, NeedsDefaultObject::class);
+
+        $first = $container->get(NeedsDefaultObject::class);
+        $second = $container->get(NeedsDefaultObject::class);
+
+        self::assertSame($first, $second);
+        self::assertSame($first->dependency, $second->dependency);
+    }
+
+    public function testNullableSingletonFactoryIsEvaluatedOnlyOnce(): void
+    {
+        $calls = 0;
+        $container = new Container();
+        $container->singleton('nullable.singleton', static function () use (&$calls): null {
+            $calls++;
+
+            return null;
+        });
+
+        self::assertNull($container->get('nullable.singleton'));
+        self::assertNull($container->get('nullable.singleton'));
+        self::assertSame(1, $calls);
+    }
+
+    public function testNullableScopedFactoryIsEvaluatedOncePerScope(): void
+    {
+        $calls = 0;
+        $container = new Container();
+        $container->scoped('nullable.scoped', static function () use (&$calls): null {
+            $calls++;
+
+            return null;
+        });
+        $firstScope = $container->beginScope(ScopeKind::Request);
+        $secondScope = $container->beginScope(ScopeKind::Request);
+
+        self::assertNull($firstScope->get('nullable.scoped'));
+        self::assertNull($firstScope->get('nullable.scoped'));
+        self::assertNull($secondScope->get('nullable.scoped'));
+        self::assertSame(2, $calls);
+
+        $firstScope->close();
+        $secondScope->close();
+    }
+
+    public function testNullableTransientFactoryIsEvaluatedForEveryResolution(): void
+    {
+        $calls = 0;
+        $container = new Container();
+        $container->set('nullable.transient', static function () use (&$calls): null {
+            $calls++;
+
+            return null;
+        });
+
+        self::assertNull($container->get('nullable.transient'));
+        self::assertNull($container->get('nullable.transient'));
+        self::assertSame(2, $calls);
+    }
+
+    public function testFailedSingletonInitializationIsRetried(): void
+    {
+        $calls = 0;
+        $container = new Container();
+        $container->singleton('retry.singleton', static function () use (&$calls): null {
+            $calls++;
+            if ($calls === 1) {
+                throw new \RuntimeException('initialization failed');
+            }
+
+            return null;
+        });
+
+        try {
+            $container->get('retry.singleton');
+            self::fail('Expected the first initialization to fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertSame('initialization failed', $exception->getMessage());
+        }
+
+        self::assertNull($container->get('retry.singleton'));
+        self::assertSame(2, $calls);
     }
 
     public function testDefaultConstructorValueIsUsedForUnboundNonInstantiableClass(): void

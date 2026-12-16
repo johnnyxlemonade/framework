@@ -28,6 +28,7 @@ use Lemonade\Framework\Container\Exception\ServiceNotFoundException;
 use Lemonade\Framework\Container\Exception\SingletonDependsOnScopedServiceException;
 use ReflectionClass;
 use ReflectionNamedType;
+use ReflectionParameter;
 
 /**
  * Resolves concrete object graphs through reflection while keeping explicit definitions and their
@@ -61,12 +62,14 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
      *         name: string,
      *         kind: 'class'|'interface'|'unresolvable',
      *         dependency: class-string|null,
-     *         hasDefaultValue: bool,
-     *         defaultValue: mixed
+     *         defaultParameter: ReflectionParameter|null
      *     }>
      * }>
      */
     private array $buildPlans = [];
+
+    /** @var array<string, array<string, mixed>> */
+    private array $scalarDefaultValues = [];
 
     /**
      * @var list<string>
@@ -355,7 +358,7 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
 
         $definition = $plan->definition($canonicalId);
 
-        if ($definition?->lifetime === ServiceLifetime::Singleton && isset($this->instances[$canonicalId])) {
+        if ($definition?->lifetime === ServiceLifetime::Singleton && array_key_exists($canonicalId, $this->instances)) {
             return $this->instances[$canonicalId];
         }
 
@@ -526,8 +529,7 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
                     parameterName: $parameter['name'],
                     kind: $parameter['kind'],
                     dependency: $parameter['dependency'],
-                    hasDefaultValue: $parameter['hasDefaultValue'],
-                    defaultValue: $parameter['defaultValue'],
+                    defaultParameter: $parameter['defaultParameter'],
                 );
             }
 
@@ -545,8 +547,7 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
      *         name: string,
      *         kind: 'class'|'interface'|'unresolvable',
      *         dependency: class-string|null,
-     *         hasDefaultValue: bool,
-     *         defaultValue: mixed
+     *         defaultParameter: ReflectionParameter|null
      *     }>
      * }
      */
@@ -611,10 +612,7 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
                 'name' => $parameter->getName(),
                 'kind' => $kind,
                 'dependency' => $dependency,
-                'hasDefaultValue' => $parameter->isDefaultValueAvailable(),
-                'defaultValue' => $parameter->isDefaultValueAvailable()
-                    ? $parameter->getDefaultValue()
-                    : null,
+                'defaultParameter' => $parameter->isDefaultValueAvailable() ? $parameter : null,
             ];
         }
 
@@ -640,8 +638,7 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
         string $parameterName,
         string $kind,
         ?string $dependency,
-        bool $hasDefaultValue,
-        mixed $defaultValue,
+        ?ReflectionParameter $defaultParameter,
     ): mixed {
         $contextualBinding = $this->compiledPlan()->contextualParameter($className, $parameterName);
         if (!$contextualBinding instanceof ContextualBinding && $dependency !== null) {
@@ -653,8 +650,8 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
         }
 
         if ($kind === 'unresolvable' || $dependency === null) {
-            if ($hasDefaultValue) {
-                return $defaultValue;
+            if ($defaultParameter instanceof ReflectionParameter) {
+                return $this->defaultParameterValue($className, $parameterName, $defaultParameter);
             }
 
             throw new ContainerException(sprintf(
@@ -670,17 +667,17 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
 
         if (
             $kind === 'class'
-            && $hasDefaultValue
+            && $defaultParameter instanceof ReflectionParameter
             && !$scopeHasBinding
             && !$this->isBound($dependency)
             && !(new ReflectionClass($dependency))->isInstantiable()
         ) {
-            return $defaultValue;
+            return $this->defaultParameterValue($className, $parameterName, $defaultParameter);
         }
 
         if ($kind === 'interface' && !$scopeHasBinding && !$this->isBound($dependency)) {
-            if ($hasDefaultValue) {
-                return $defaultValue;
+            if ($defaultParameter instanceof ReflectionParameter) {
+                return $this->defaultParameterValue($className, $parameterName, $defaultParameter);
             }
 
             throw new ServiceNotFoundException(sprintf(
@@ -692,6 +689,23 @@ final class Container implements ContainerInterface, ContainerBuilderInterface, 
         }
 
         return $runtimeContainer->get($dependency);
+    }
+
+    private function defaultParameterValue(
+        string $className,
+        string $parameterName,
+        ReflectionParameter $parameter,
+    ): mixed {
+        if (array_key_exists($parameterName, $this->scalarDefaultValues[$className] ?? [])) {
+            return $this->scalarDefaultValues[$className][$parameterName];
+        }
+
+        $value = $parameter->getDefaultValue();
+        if (is_scalar($value) || $value === null) {
+            $this->scalarDefaultValues[$className][$parameterName] = $value;
+        }
+
+        return $value;
     }
 
     private function resolveContextualBinding(ContainerInterface $runtimeContainer, ContextualBinding $binding): mixed

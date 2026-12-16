@@ -24,6 +24,7 @@ use Lemonade\Framework\Queue\QueueLeaseInterface;
 use Lemonade\Framework\Queue\QueueServiceProvider;
 use Lemonade\Framework\Queue\QueueTransportInterface;
 use Lemonade\Framework\Queue\RenewableQueueTransportInterface;
+use Lemonade\Framework\Queue\Transport\DatabaseQueueTransport;
 use Lemonade\Framework\Queue\Transport\SyncQueueTransport;
 use PHPUnit\Framework\TestCase;
 
@@ -253,7 +254,11 @@ final class QueueBusTest extends TestCase
         (new QueueServiceProvider())->register($container);
         $container->singleton(
             QueueConfig::class,
-            new QueueConfig('sync', ['sync'], [], new QueueDatabaseConfig('jobs', 'failed_jobs')),
+            new QueueConfig('sync', ['sync', 'database'], [], new QueueDatabaseConfig('jobs', 'failed_jobs')),
+        );
+        $container->singleton(
+            AppConfig::class,
+            new AppConfig(null, null, '', '', 'testing', false, '', '', '', null),
         );
         $bus = $container->get(QueueBusInterface::class);
         $handled = 0;
@@ -266,7 +271,96 @@ final class QueueBusTest extends TestCase
         self::assertSame(1, $handled);
     }
 
-    public function testProviderRejectsDatabaseQueueWithoutApplicationSecret(): void
+    public function testProviderInitializesDatabaseTransportOnlyOnceOnFirstDatabaseDispatch(): void
+    {
+        $container = new Container();
+        (new QueueServiceProvider())->register($container);
+        $container->singleton(
+            QueueConfig::class,
+            new QueueConfig('sync', ['sync', 'database'], [], new QueueDatabaseConfig('jobs', 'failed_jobs')),
+        );
+        $initializations = 0;
+        $database = new QueueBusTransportSpy();
+        $container->singleton(DatabaseQueueTransport::class, static function () use (&$initializations, $database): QueueTransportInterface {
+            $initializations++;
+
+            return $database;
+        });
+
+        $bus = $container->get(QueueBusInterface::class);
+        self::assertSame(0, $initializations);
+        $bus->addHandler(QueueBusMessage::class, static function (): void {});
+        $bus->dispatch(new QueueBusMessage(), transport: 'sync');
+        self::assertSame(0, $initializations);
+
+        $bus->dispatch(new QueueBusMessage(), transport: 'database');
+        $bus->dispatch(new QueueBusMessage(), transport: 'database');
+
+        self::assertSame(1, $initializations);
+        self::assertCount(2, $database->enqueued);
+    }
+
+    public function testProviderInitializesDatabaseTransportOnlyOnceOnFirstProcessNext(): void
+    {
+        $container = new Container();
+        (new QueueServiceProvider())->register($container);
+        $container->singleton(
+            QueueConfig::class,
+            new QueueConfig('sync', ['sync', 'database'], [], new QueueDatabaseConfig('jobs', 'failed_jobs')),
+        );
+        $initializations = 0;
+        $database = new QueueBusTransportSpy(new QueuedMessage(new QueueBusMessage()));
+        $container->singleton(DatabaseQueueTransport::class, static function () use (&$initializations, $database): QueueTransportInterface {
+            $initializations++;
+
+            return $database;
+        });
+        $bus = $container->get(QueueBusInterface::class);
+        $handled = 0;
+        $bus->addHandler(QueueBusMessage::class, static function () use (&$handled): void {
+            $handled++;
+        });
+
+        self::assertTrue($bus->processNext(transport: 'database'));
+        self::assertFalse($bus->processNext(transport: 'database'));
+
+        self::assertSame(1, $initializations);
+        self::assertSame(1, $handled);
+        self::assertCount(1, $database->acknowledged);
+    }
+
+    public function testDatabaseInitializationFailureIsDeferredUntilDatabaseUse(): void
+    {
+        $container = new Container();
+        (new QueueServiceProvider())->register($container);
+        $container->singleton(
+            QueueConfig::class,
+            new QueueConfig('sync', ['sync', 'database'], [], new QueueDatabaseConfig('jobs', 'failed_jobs')),
+        );
+        $failure = new \RuntimeException('database transport unavailable');
+        $initializations = 0;
+        $container->singleton(DatabaseQueueTransport::class, static function () use (&$initializations, $failure): never {
+            $initializations++;
+
+            throw $failure;
+        });
+
+        $bus = $container->get(QueueBusInterface::class);
+        $bus->addHandler(QueueBusMessage::class, static function (): void {});
+        $bus->dispatch(new QueueBusMessage(), transport: 'sync');
+        self::assertSame(0, $initializations);
+
+        try {
+            $bus->dispatch(new QueueBusMessage(), transport: 'database');
+            self::fail('Expected database transport initialization to fail.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+
+        self::assertSame(1, $initializations);
+    }
+
+    public function testProviderRejectsDatabaseQueueWithoutApplicationSecretWhenDatabaseIsFirstUsed(): void
     {
         $container = new Container();
         (new QueueServiceProvider())->register($container);
@@ -282,7 +376,8 @@ final class QueueBusTest extends TestCase
         $this->expectException(\LogicException::class);
         $this->expectExceptionMessage('APP_SECRET');
 
-        $container->get(QueueBusInterface::class);
+        $bus = $container->get(QueueBusInterface::class);
+        $bus->dispatch(new QueueBusMessage(), transport: 'database');
     }
 
     private function bus(?QueueBusTransportSpy $database = null): QueueBus

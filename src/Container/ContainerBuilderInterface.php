@@ -17,6 +17,9 @@ namespace Lemonade\Framework\Container;
 interface ContainerBuilderInterface extends ContainerInterface
 {
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for transient behavior
+     *
      * @param class-string|non-empty-string $id
      * @param callable(ContainerInterface):mixed|object|non-empty-string $concrete
      */
@@ -29,12 +32,18 @@ interface ContainerBuilderInterface extends ContainerInterface
     public function singleton(string $id, callable|object|string $concrete): void;
 
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for scoped behavior
+     *
      * @param class-string|non-empty-string $id
      * @param callable(ContainerInterface):mixed|object|non-empty-string $concrete
      */
     public function scoped(string $id, callable|object|string $concrete): void;
 
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for transient behavior
+     *
      * @param class-string|non-empty-string $id
      * @param callable(ContainerInterface):mixed|object|non-empty-string $concrete
      */

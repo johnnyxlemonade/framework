@@ -85,7 +85,7 @@ final class ScopedContainer implements ScopedContainerInterface
 
     public function hasInstance(string $id): bool
     {
-        return isset($this->instances[$id]);
+        return array_key_exists($id, $this->instances);
     }
 
     public function instance(string $id): mixed

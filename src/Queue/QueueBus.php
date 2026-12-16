@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Queue;
 
+use Closure;
 use Lemonade\Framework\Container\ContainerInterface;
 use Lemonade\Framework\Container\ScopeFactoryInterface;
 use Lemonade\Framework\Queue\Exception\QueueHandlerFailureException;
@@ -24,16 +25,22 @@ final class QueueBus implements QueueBusInterface
     private readonly JobHandlerRegistry $handlers;
     private readonly JobHandlerInvoker $invoker;
 
+    /** @var array<string, QueueTransportInterface|(Closure():QueueTransportInterface)> */
+    private array $transports;
+
     /**
-     * @param array<string, QueueTransportInterface> $transports
+     * Existing transport instances remain supported; framework composition may defer a transport through a closure.
+     *
+     * @param array<string, QueueTransportInterface|(Closure():QueueTransportInterface)> $transports
      */
     public function __construct(
         ContainerInterface $container,
-        private readonly array $transports,
+        array $transports,
         private readonly string $defaultTransport = 'sync',
         ?JobHandlerRegistry $handlers = null,
         ?JobHandlerInvoker $invoker = null,
     ) {
+        $this->transports = $transports;
         $this->handlers = $handlers ?? new JobHandlerRegistry();
         if ($invoker === null) {
             if (!$container instanceof ScopeFactoryInterface) {
@@ -132,6 +139,12 @@ final class QueueBus implements QueueBusInterface
             throw new \RuntimeException(sprintf('Queue transport "%s" is not configured.', $name));
         }
 
-        return $this->transports[$name];
+        $transport = $this->transports[$name];
+        if ($transport instanceof Closure) {
+            $transport = $transport();
+            $this->transports[$name] = $transport;
+        }
+
+        return $transport;
     }
 }

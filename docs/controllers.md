@@ -106,10 +106,16 @@ the kernel response pipeline has completed, so the emitter does not replace them
 response. Before the first body chunk an outer integration may still handle the exception; once a
 chunk has been emitted, the status and headers cannot reliably be changed into an error page.
 
-For a matched route, an action receiving `ServerRequestInterface` gets the same request instance
-that route middleware received. Its `RouteRequestAttributes::MATCH` attribute contains the
-immutable `RouteMatch` with the matched controller, action, parameters and, for named explicit
-routes, route name.
+For a matched route, constructor and action injection of `ServerRequestInterface` receive the same
+final request instance passed by the innermost route middleware. Changes made with PSR-7 `with*()`
+methods are therefore visible during controller construction. Its `RouteRequestAttributes::MATCH`
+attribute contains the immutable `RouteMatch` with the matched controller, action, parameters and,
+for named explicit routes, route name.
+
+`RequestData` is a snapshot of the request used when that scoped service is first resolved. Resolve
+it in the controller or another dependency created after route middleware when it must observe the
+final route request. A middleware that resolves `RequestData` and then creates a different PSR-7
+request does not mutate the already-created snapshot.
 
 ```php
 use Psr\Http\Message\ServerRequestInterface;

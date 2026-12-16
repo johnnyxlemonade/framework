@@ -25,8 +25,10 @@ use Lemonade\Framework\Core\Context\ApplicationContext;
 use Lemonade\Framework\Core\Logging\LoggingServiceProvider;
 use Lemonade\Framework\Filesystem\FilesystemServiceProvider;
 use Lemonade\Framework\Http\HttpServiceProvider;
+use Lemonade\Framework\Http\Request\RequestContextResolver;
 use Lemonade\Framework\Observability\Http\HttpCheckpoint;
 use Lemonade\Framework\Observability\Http\Internal\HttpInstrumentation;
+use Throwable;
 
 /**
  * Coordinates the shared root-container bootstrap for application entrypoints.
@@ -41,6 +43,10 @@ final class ApplicationBootstrapper
 {
     /** @var array<string, true> */
     private array $loadedConfigurations = [];
+
+    private bool $booted = false;
+
+    private ?Throwable $failure = null;
 
     /**
      * Shares the root bootstrap services and the HTTP boundary without starting a request.
@@ -58,21 +64,27 @@ final class ApplicationBootstrapper
      */
     public function loadConfiguration(BootstrapEntrypoint $entrypoint): void
     {
+        $this->rethrowFailure();
+
         if (isset($this->loadedConfigurations[$entrypoint->value])) {
             return;
         }
 
-        (new ConfigLoader())->loadApplication(
-            $this->framework,
-            $this->context,
-            match ($entrypoint) {
-                BootstrapEntrypoint::Http => ConfigLoader::ENTRYPOINT_HTTP,
-                BootstrapEntrypoint::Cli => ConfigLoader::ENTRYPOINT_CLI,
-            },
-        );
+        try {
+            (new ConfigLoader())->loadApplication(
+                $this->framework,
+                $this->context,
+                match ($entrypoint) {
+                    BootstrapEntrypoint::Http => ConfigLoader::ENTRYPOINT_HTTP,
+                    BootstrapEntrypoint::Cli => ConfigLoader::ENTRYPOINT_CLI,
+                },
+            );
 
-        $this->loadedConfigurations[$entrypoint->value] = true;
-        $this->diagnostics->checkpoint(HttpCheckpoint::ConfigurationLoaded);
+            $this->loadedConfigurations[$entrypoint->value] = true;
+            $this->diagnostics->checkpoint(HttpCheckpoint::ConfigurationLoaded);
+        } catch (Throwable $exception) {
+            $this->fail($exception);
+        }
     }
 
     /**
@@ -80,24 +92,39 @@ final class ApplicationBootstrapper
      */
     public function bootstrap(BootstrapEntrypoint $entrypoint): void
     {
-        if ($entrypoint === BootstrapEntrypoint::Http) {
-            $this->diagnostics->checkpoint(HttpCheckpoint::BootstrapStarted);
+        $this->rethrowFailure();
+
+        if ($this->booted) {
+            return;
         }
 
-        $this->loadConfiguration($entrypoint);
-        $this->applyRuntimeAppConfig();
-        $plan = $this->providerPlan($entrypoint);
-        $this->framework->registerPlan($plan);
-        $this->diagnostics->checkpoint(HttpCheckpoint::ProvidersRegistered);
+        try {
+            if ($entrypoint === BootstrapEntrypoint::Http) {
+                $this->diagnostics->checkpoint(HttpCheckpoint::BootstrapStarted);
+            }
 
-        $this->framework->bootProviders();
-        $this->diagnostics->checkpoint(HttpCheckpoint::ProvidersBooted);
+            $this->loadConfiguration($entrypoint);
+            if ($entrypoint === BootstrapEntrypoint::Http) {
+                $this->container->get(RequestContextResolver::class);
+            }
+            $this->applyRuntimeAppConfig();
+            $plan = $this->providerPlan($entrypoint);
+            $this->framework->registerPlan($plan);
+            $this->diagnostics->checkpoint(HttpCheckpoint::ProvidersRegistered);
 
-        $this->registerRoutes($entrypoint);
-        $this->framework->finalizeRoutes();
+            $this->framework->bootProviders();
+            $this->diagnostics->checkpoint(HttpCheckpoint::ProvidersBooted);
 
-        if ($entrypoint === BootstrapEntrypoint::Http) {
-            $this->diagnostics->checkpoint(HttpCheckpoint::RoutesRegistered);
+            $this->registerRoutes($entrypoint);
+            $this->framework->finalizeRoutes();
+
+            if ($entrypoint === BootstrapEntrypoint::Http) {
+                $this->diagnostics->checkpoint(HttpCheckpoint::RoutesRegistered);
+            }
+
+            $this->booted = true;
+        } catch (Throwable $exception) {
+            $this->fail($exception);
         }
     }
 
@@ -177,6 +204,20 @@ final class ApplicationBootstrapper
         }
 
         $this->framework->routesFromFile($routingConfig);
+    }
+
+    private function rethrowFailure(): void
+    {
+        if ($this->failure !== null) {
+            throw $this->failure;
+        }
+    }
+
+    private function fail(Throwable $exception): never
+    {
+        $this->failure ??= $exception;
+
+        throw $this->failure;
     }
 
 }

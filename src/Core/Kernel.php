@@ -45,7 +45,6 @@ use Throwable;
  */
 final class Kernel
 {
-    private bool $booted = false;
     private readonly ApplicationBootstrapper $bootstrapper;
 
     /**
@@ -73,26 +72,18 @@ final class Kernel
     /**
      * Bootstraps the HTTP kernel once for the current instance.
      *
-     * When the kernel has already been booted, the method returns without doing
-     * any further work. Otherwise it loads application configuration files,
+     * The shared bootstrapper returns after a prior success and rethrows the
+     * original exception after a prior failure. On its first attempt it loads application configuration files,
      * applies runtime app configuration, prepares core diagnostics and logging,
      * registers shared and HTTP framework providers, registers configured
-     * application providers, loads routes from the Routing.php file, and marks
-     * the kernel as booted.
+     * application providers, and loads routes from the Routing.php file.
      *
      * The method is idempotent for a single kernel instance.
      */
     public function bootstrap(): void
     {
-        if ($this->booted) {
-            return;
-        }
-
         $this->bootstrapper->loadConfiguration(BootstrapEntrypoint::Http);
-        $this->container->get(RequestContextResolver::class);
         $this->bootstrapper->bootstrap(BootstrapEntrypoint::Http);
-
-        $this->booted = true;
     }
 
     /**

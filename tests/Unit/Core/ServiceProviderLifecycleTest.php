@@ -59,8 +59,15 @@ final class ServiceProviderLifecycleTest extends TestCase
         $framework = $this->framework();
         $framework->bootProviders();
 
-        $this->expectException(ContainerFrozenException::class);
-        $framework->register(new LifecycleDefinitionProvider());
+        try {
+            $framework->register(new LifecycleDefinitionProvider());
+            self::fail('Expected registration after successful bootstrap to remain closed.');
+        } catch (ContainerFrozenException) {
+            self::addToAssertionCount(1);
+        }
+
+        $framework->bootProviders();
+        self::addToAssertionCount(1);
     }
 
     public function testProviderImplementingDefinitionAndBootContractsWorks(): void
@@ -96,6 +103,79 @@ final class ServiceProviderLifecycleTest extends TestCase
         $framework->bootProviders();
 
         self::assertSame(['first.boot'], LifecycleEvents::$events);
+    }
+
+    public function testRegistrationFailureIsFinalAndRethrowsTheOriginalExceptionWithoutRepeatingSideEffects(): void
+    {
+        LifecycleEvents::$events = [];
+        $failure = new \RuntimeException('registration failed');
+        $framework = $this->framework();
+
+        try {
+            $framework->register(
+                new LifecycleDefinitionProvider(),
+                new LifecycleFailingRegistrationProvider($failure),
+                new LifecycleThirdRegistrationProvider(),
+            );
+            self::fail('Expected provider registration to fail.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+
+        try {
+            $framework->register(new LifecycleThirdRegistrationProvider());
+            self::fail('Expected the failed lifecycle to reject another registration attempt.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+
+        self::assertSame(['definition.register', 'failing.register'], LifecycleEvents::$events);
+    }
+
+    public function testBootFailureIsFinalAndDoesNotRepeatCompletedOrFailingProviders(): void
+    {
+        LifecycleEvents::$events = [];
+        $failure = new \RuntimeException('second provider boot failed');
+        $framework = $this->framework();
+        $framework->register(
+            new LifecycleFirstBootProvider(),
+            new LifecycleFailingBootProvider($failure),
+            new LifecycleThirdBootProvider(),
+        );
+
+        try {
+            $framework->bootProviders();
+            self::fail('Expected provider boot to fail.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+
+        try {
+            $framework->bootProviders();
+            self::fail('Expected the failed lifecycle to reject another boot attempt.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+
+        self::assertSame(['first.boot', 'failing.boot'], LifecycleEvents::$events);
+    }
+
+    public function testBootstrapFailureDoesNotAffectAnIndependentFrameworkInstance(): void
+    {
+        LifecycleEvents::$events = [];
+        $failed = $this->framework();
+        $healthy = $this->framework();
+
+        try {
+            $failed->register(new LifecycleFailingRegistrationProvider(new \RuntimeException('failed runtime')));
+            self::fail('Expected the first framework registration to fail.');
+        } catch (\RuntimeException) {
+        }
+
+        $healthy->register(new LifecycleFirstBootProvider());
+        $healthy->bootProviders();
+
+        self::assertSame(['failing.register', 'first.boot'], LifecycleEvents::$events);
     }
 
     public function testUnsupportedProviderFailsWithClearException(): void
@@ -179,6 +259,54 @@ final class LifecycleSecondBootProvider implements BootableServiceProviderInterf
     {
         unset($container);
         LifecycleEvents::$events[] = 'second.boot';
+    }
+}
+
+final readonly class LifecycleFailingRegistrationProvider implements DefinitionServiceProviderInterface
+{
+    public function __construct(
+        private \RuntimeException $failure,
+    ) {}
+
+    public function register(ContainerBuilderInterface $builder): void
+    {
+        unset($builder);
+        LifecycleEvents::$events[] = 'failing.register';
+
+        throw $this->failure;
+    }
+}
+
+final class LifecycleThirdRegistrationProvider implements DefinitionServiceProviderInterface
+{
+    public function register(ContainerBuilderInterface $builder): void
+    {
+        unset($builder);
+        LifecycleEvents::$events[] = 'third.register';
+    }
+}
+
+final readonly class LifecycleFailingBootProvider implements BootableServiceProviderInterface
+{
+    public function __construct(
+        private \RuntimeException $failure,
+    ) {}
+
+    public function boot(ContainerInterface $container): void
+    {
+        unset($container);
+        LifecycleEvents::$events[] = 'failing.boot';
+
+        throw $this->failure;
+    }
+}
+
+final class LifecycleThirdBootProvider implements BootableServiceProviderInterface
+{
+    public function boot(ContainerInterface $container): void
+    {
+        unset($container);
+        LifecycleEvents::$events[] = 'third.boot';
     }
 }
 

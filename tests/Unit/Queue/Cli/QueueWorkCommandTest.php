@@ -29,6 +29,45 @@ final class QueueWorkCommandTest extends TestCase
         self::assertSame("Process queued jobs from an async transport.\n", $this->normalizeLineEndings($result['stdout']));
     }
 
+    public function testWorkerStopsAfterTheConfiguredNumberOfProcessedJobs(): void
+    {
+        $result = $this->runQueueWorkScript(<<<'PHP'
+$queue->results = [true, true, true];
+$exit = $command->run(['default', 'database', '2', '50']);
+echo 'calls=', $queue->calls, PHP_EOL;
+exit($exit);
+PHP);
+
+        self::assertSame(0, $result['exitCode']);
+        self::assertSame('', $result['stderr']);
+        self::assertSame(
+            "[queue] waiting queue=default transport=database max=2 sleep=50ms\n"
+            . "[queue] processed=1 queue=default\n"
+            . "[queue] processed=2 queue=default\n"
+            . "calls=2\n",
+            $this->normalizeLineEndings($result['stdout']),
+        );
+    }
+
+    public function testEmptyPollDoesNotCountBeforeAJobBecomesAvailable(): void
+    {
+        $result = $this->runQueueWorkScript(<<<'PHP'
+$queue->results = [false, true];
+$exit = $command->run(['default', 'database', '1', '50']);
+echo 'calls=', $queue->calls, PHP_EOL;
+exit($exit);
+PHP);
+
+        self::assertSame(0, $result['exitCode']);
+        self::assertSame('', $result['stderr']);
+        self::assertSame(
+            "[queue] waiting queue=default transport=database max=1 sleep=50ms\n"
+            . "[queue] processed=1 queue=default\n"
+            . "calls=2\n",
+            $this->normalizeLineEndings($result['stdout']),
+        );
+    }
+
     /**
      * @return array{exitCode:int, stdout:string, stderr:string}
      */
@@ -56,7 +95,9 @@ use Lemonade\Framework\Queue\Config\QueueDatabaseConfig;
 use Lemonade\Framework\Queue\QueueBusInterface;
 
 $queue = new class implements QueueBusInterface {
-    private int $calls = 0;
+    /** @var list<bool> */
+    public array $results = [true];
+    public int $calls = 0;
 
     public function dispatch(object $message, ?string $transport = null, string $queue = 'default', int $delaySeconds = 0): void
     {
@@ -73,7 +114,7 @@ $queue = new class implements QueueBusInterface {
         unset($queue, $transport);
         $this->calls++;
 
-        return $this->calls === 1;
+        return array_shift($this->results) ?? false;
     }
 };
 

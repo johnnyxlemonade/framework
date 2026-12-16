@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Tests\Integration\Queue;
 
+use Lemonade\Framework\Database\Connection\ConnectionInterface;
 use Lemonade\Framework\Database\Connection\DatabaseConfig;
+use Lemonade\Framework\Database\Driver\Mysql\MysqlConnection;
+use Lemonade\Framework\Database\Driver\Mysql\MysqlDatabaseDriver;
 use Lemonade\Framework\Database\Driver\Mysql\MysqlIdentifierEscaper;
 use Lemonade\Framework\Database\Driver\Pdo\PdoConnection;
 use Lemonade\Framework\Database\Driver\Pdo\PdoDatabaseDriver;
@@ -18,20 +21,172 @@ use Lemonade\Framework\Queue\MessageCodecRegistry;
 use Lemonade\Framework\Queue\MessageSerializer;
 use Lemonade\Framework\Queue\QueuedMessage;
 use Lemonade\Framework\Queue\Transport\DatabaseQueueTransport;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class DatabaseQueueTransportMysqlTest extends TestCase
 {
-    public function testMysqlLeaseRecoveryFencesTheStaleWorker(): void
+    #[DataProvider('mysqlAdapterProvider')]
+    public function testMysqlLeaseRecoveryFencesTheStaleWorker(bool $nativeConnection): void
     {
-        if (!extension_loaded('pdo_mysql')) {
+        $this->withTransport(function (
+            ConnectionInterface $connection,
+            DatabaseQueueTransport $first,
+            string $table,
+            string $failedTable,
+        ): void {
+            $second = $this->transport($connection, $table, $failedTable);
+            $first->enqueue(new QueuedMessage(new MysqlLeaseMessage('mysql')));
+            $stale = $first->dequeue('default');
+            self::assertInstanceOf(QueuedMessage::class, $stale);
+            $connection->statement(sprintf('UPDATE `%s` SET reserved_until = 0', $table));
+            $current = $second->dequeue('default');
+            self::assertInstanceOf(QueuedMessage::class, $current);
+            self::assertSame(2, $current->attempts());
+
+            try {
+                $first->ack($stale);
+                self::fail('Expected stale MySQL acknowledgement to lose ownership.');
+            } catch (QueueLeaseLostException) {
+                $second->ack($current);
+                self::assertSame([], $connection->select(sprintf('SELECT id FROM `%s`', $table)));
+            }
+        }, $nativeConnection);
+    }
+
+    #[DataProvider('mysqlAdapterProvider')]
+    public function testMysqlDequeueRejectsAnActiveApplicationTransactionWithoutChangingTheJob(bool $nativeConnection): void
+    {
+        $this->withTransport(function (
+            ConnectionInterface $connection,
+            DatabaseQueueTransport $transport,
+            string $table,
+        ): void {
+            $transport->enqueue(new QueuedMessage(new MysqlLeaseMessage('transaction')));
+            $caught = null;
+
+            $connection->beginTransaction();
+            try {
+                try {
+                    $transport->dequeue('default');
+                } catch (\LogicException $exception) {
+                    $caught = $exception;
+                }
+
+                self::assertInstanceOf(\LogicException::class, $caught);
+                $row = $connection->select(sprintf(
+                    'SELECT attempts, reserved_at, reservation_token, reserved_until FROM `%s`',
+                    $table,
+                ))[0];
+                self::assertSame(0, (int) $row['attempts']);
+                self::assertNull($row['reserved_at']);
+                self::assertNull($row['reservation_token']);
+                self::assertNull($row['reserved_until']);
+            } finally {
+                if ($connection->inTransaction()) {
+                    $connection->rollBack();
+                }
+            }
+        }, $nativeConnection);
+    }
+
+    #[DataProvider('mysqlAdapterProvider')]
+    public function testMysqlRepeatedRenewalInTheSameSecondDoesNotAccumulateLeaseTime(bool $nativeConnection): void
+    {
+        $this->withTransport(function (
+            ConnectionInterface $connection,
+            DatabaseQueueTransport $transport,
+        ): void {
+            $transport->enqueue(new QueuedMessage(new MysqlLeaseMessage('renew')));
+            $delivery = $transport->dequeue('default');
+            self::assertInstanceOf(QueuedMessage::class, $delivery);
+
+            $firstRenewal = $transport->renew($delivery);
+            $secondRenewal = $transport->renew($delivery);
+
+            self::assertSame($firstRenewal, $secondRenewal);
+        }, $nativeConnection);
+    }
+
+    #[DataProvider('mysqlAdapterProvider')]
+    public function testMysqlStrictModeStoresBoundaryUtf8FailureAndMovesTheJob(bool $nativeConnection): void
+    {
+        $this->withTransport(function (
+            ConnectionInterface $connection,
+            DatabaseQueueTransport $transport,
+            string $table,
+            string $failedTable,
+        ): void {
+            $transport->enqueue(new QueuedMessage(new MysqlLeaseMessage('failure')));
+            $delivery = $transport->dequeue('default');
+            self::assertInstanceOf(QueuedMessage::class, $delivery);
+
+            $transport->fail($delivery, str_repeat('a', 2_047) . 'č');
+
+            self::assertSame([], $connection->select(sprintf('SELECT id FROM `%s`', $table)));
+            $failed = $connection->select(sprintf('SELECT error_message FROM `%s`', $failedTable));
+            self::assertCount(1, $failed);
+            self::assertSame(str_repeat('a', 2_047), $failed[0]['error_message']);
+            self::assertTrue(mb_check_encoding($failed[0]['error_message'], 'UTF-8'));
+        }, $nativeConnection);
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function mysqlAdapterProvider(): iterable
+    {
+        yield 'PDO MySQL' => [false];
+        yield 'native MySQLi' => [true];
+    }
+
+    private function transport(
+        ConnectionInterface $connection,
+        string $table,
+        string $failedTable,
+    ): DatabaseQueueTransport {
+        $escaper = new MysqlIdentifierEscaper('');
+        $protector = new IdentifierProtector($escaper);
+
+        if ($connection instanceof MysqlConnection) {
+            $config = $this->nativeConfig();
+            $driver = new MysqlDatabaseDriver($connection, $config, $escaper, $protector);
+        } elseif ($connection instanceof PdoConnection) {
+            $config = $this->config();
+            $driver = new PdoDatabaseDriver($connection, $escaper, $protector);
+        } else {
+            throw new \LogicException('Unsupported MySQL test connection.');
+        }
+
+        $dialect = DatabaseQueueDialect::fromConfig($config);
+
+        return new DatabaseQueueTransport(
+            db: $driver,
+            serializer: $this->serializer(),
+            connection: $connection,
+            dialect: $dialect,
+            schemaValidator: new DatabaseQueueSchemaValidator($driver, $connection, $dialect),
+            table: $table,
+            failedTable: $failedTable,
+        );
+    }
+
+    /**
+     * @param callable(ConnectionInterface, DatabaseQueueTransport, string, string): void $test
+     */
+    private function withTransport(callable $test, bool $nativeConnection): void
+    {
+        if (!$nativeConnection && !extension_loaded('pdo_mysql')) {
             self::markTestSkipped('pdo_mysql is required for the MySQL queue lifecycle test.');
+        }
+        if ($nativeConnection && !extension_loaded('mysqli')) {
+            self::markTestSkipped('mysqli is required for the native MySQL queue lifecycle test.');
         }
 
         $suffix = bin2hex(random_bytes(6));
         $table = 'queue_lease_' . $suffix;
         $failedTable = 'queue_failed_' . $suffix;
-        $connection = $this->connection();
+        $connection = $nativeConnection
+            ? new MysqlConnection($this->nativeConfig(), new DatabaseInstrumentation())
+            : new PdoConnection($this->config(), new DatabaseInstrumentation());
 
         try {
             $connection->serverVersion();
@@ -57,50 +212,7 @@ final class DatabaseQueueTransportMysqlTest extends TestCase
                 $failedTable,
             ));
 
-            $config = $this->config();
-            $escaper = new MysqlIdentifierEscaper('');
-            $driver = new PdoDatabaseDriver(
-                connection: $connection,
-                identifierEscaper: $escaper,
-                identifierProtector: new IdentifierProtector($escaper),
-            );
-            $serializer = $this->serializer();
-            $dialect = DatabaseQueueDialect::fromConfig($config);
-            $validator = new DatabaseQueueSchemaValidator($driver, $connection, $dialect);
-            $first = new DatabaseQueueTransport(
-                db: $driver,
-                serializer: $serializer,
-                connection: $connection,
-                dialect: $dialect,
-                schemaValidator: $validator,
-                table: $table,
-                failedTable: $failedTable,
-            );
-            $second = new DatabaseQueueTransport(
-                db: $driver,
-                serializer: $serializer,
-                connection: $connection,
-                dialect: $dialect,
-                schemaValidator: $validator,
-                table: $table,
-                failedTable: $failedTable,
-            );
-
-            $first->enqueue(new QueuedMessage(new MysqlLeaseMessage('mysql')));
-            $stale = $first->dequeue('default');
-            self::assertInstanceOf(QueuedMessage::class, $stale);
-            $connection->statement(sprintf('UPDATE `%s` SET reserved_until = 0', $table));
-            $current = $second->dequeue('default');
-            self::assertInstanceOf(QueuedMessage::class, $current);
-            self::assertSame(2, $current->attempts());
-
-            try {
-                $first->ack($stale);
-                self::fail('Expected stale MySQL acknowledgement to lose ownership.');
-            } catch (QueueLeaseLostException) {
-                $second->ack($current);
-                self::assertSame([], $connection->select(sprintf('SELECT id FROM `%s`', $table)));
-            }
+            $test($connection, $this->transport($connection, $table, $failedTable), $table, $failedTable);
         } finally {
             try {
                 $connection->statement(sprintf('DROP TABLE IF EXISTS `%s`', $table));
@@ -109,11 +221,6 @@ final class DatabaseQueueTransportMysqlTest extends TestCase
                 // The test is already skipped or failed because the integration database is unavailable.
             }
         }
-    }
-
-    private function connection(): PdoConnection
-    {
-        return new PdoConnection($this->config(), new DatabaseInstrumentation());
     }
 
     private function config(): DatabaseConfig
@@ -135,6 +242,26 @@ final class DatabaseQueueTransportMysqlTest extends TestCase
             ),
             'username' => is_string($username) ? $username : 'db',
             'password' => is_string($password) ? $password : 'db',
+        ]);
+    }
+
+    private function nativeConfig(): DatabaseConfig
+    {
+        $host = getenv('DB_HOST');
+        $port = getenv('DB_PORT');
+        $database = getenv('DB_NAME');
+        $username = getenv('DB_USER');
+        $password = getenv('DB_PASS');
+
+        return DatabaseConfig::fromArray([
+            'driver' => 'mysql',
+            'host' => is_string($host) ? $host : 'db',
+            'port' => is_string($port) ? (int) $port : 3306,
+            'database' => is_string($database) ? $database : 'db',
+            'username' => is_string($username) ? $username : 'db',
+            'password' => is_string($password) ? $password : 'db',
+            'charset' => 'utf8mb4',
+            'strict' => true,
         ]);
     }
 

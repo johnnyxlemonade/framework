@@ -44,16 +44,21 @@ final class ContainerBuilder implements ContainerBuilderInterface
     private array $contextualBindings = [];
 
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for transient behavior
+     *
      * @param class-string|string $id
      * @param callable(ContainerInterface):mixed|object|string $concrete
      */
     public function set(string $id, callable|object|string $concrete): void
     {
-        $this->assertMutable();
         $this->define($id, $concrete, ServiceLifetime::Transient);
     }
 
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for transient behavior
+     *
      * @param class-string|string $id
      * @param callable(ContainerInterface):mixed|object|string $concrete
      */
@@ -72,6 +77,9 @@ final class ContainerBuilder implements ContainerBuilderInterface
     }
 
     /**
+     * Passing an existing non-callable object is deprecated because it keeps singleton identity;
+     * use a class string or factory for scoped behavior
+     *
      * @param class-string|string $id
      * @param callable(ContainerInterface):mixed|object|string $concrete
      */
@@ -262,6 +270,8 @@ final class ContainerBuilder implements ContainerBuilderInterface
      */
     private function define(string $id, callable|object|string $concrete, ServiceLifetime $lifetime): void
     {
+        $this->assertMutable();
+
         if (isset($this->aliases[$id])) {
             throw new DuplicateServiceAliasException(sprintf(
                 'Service definition "%s" conflicts with an existing service alias.',

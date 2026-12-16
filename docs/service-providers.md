@@ -53,6 +53,13 @@ provider registers. Definitions then register through the builder, the builder f
 then do optional `boot(ContainerInterface $container)` hooks run. A boot hook is runtime-only and
 cannot change container definitions.
 
+A failed bootstrap is final for that runtime instance. The lifecycle preserves and rethrows the
+original exception on every later bootstrap attempt without repeating completed provider or route
+side effects. It does not roll providers back and does not retry them; create a new framework runtime
+after correcting the failure. A successful bootstrap remains idempotent. Exceptions raised later by
+ordinary HTTP controllers, middleware or CLI commands are request or command failures and do not
+change this bootstrap state.
+
 ## Provider dependencies
 
 A provider can implement `DependentServiceProviderInterface` to declare provider classes that must

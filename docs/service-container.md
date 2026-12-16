@@ -24,6 +24,14 @@ Explicit bindings accept a class name, a factory callable or a concrete object a
 $builder->singleton('custom.service', new CustomService());
 ```
 
+An existing non-callable object always keeps that exact identity and therefore has singleton
+semantics. For 1.x compatibility this also applies when the object is passed to `set()`,
+`transient()` or `scoped()`, but those combinations are deprecated because an existing instance
+cannot become a fresh transient or scope-local value. Use a class string or factory for transient
+and scoped services. Use `instance()` or `singleton()` when registering an existing object.
+Callable and invokable objects remain factories and keep their existing behavior; they are not
+treated as prebuilt service instances.
+
 ## Definition planning
 
 Explicit registrations are represented internally as immutable service definitions and compiled into
@@ -43,9 +51,10 @@ phase after all providers have registered and the builder is frozen.
 
 ## Service lifetimes and scopes
 
-`set()` and `transient()` create a fresh service value for every resolution. `singleton()` caches a
-service in the root container. `scoped()` caches a service only in the active request, command or
-job scope.
+`set()` and `transient()` create a fresh service value for every resolution when given a class
+string or factory. `singleton()` caches a service in the root container. `scoped()` caches a service
+created from a class string or factory only in the active request, command or job scope. The
+existing-object compatibility rule above takes precedence over a requested lifetime.
 
 ```php
 use Lemonade\Framework\Container\ScopeFactoryInterface;
@@ -255,6 +264,9 @@ Autowiring is the container contract and is intentionally limited:
 - missing services fail with a service-not-found exception
 
 Autowiring creates a new concrete instance for every resolution. It does not emit a warning or write diagnostics.
+Constructor defaults follow native PHP semantics: scalar defaults are reused as values, while an object default is
+evaluated separately for each newly constructed consumer. An explicit or contextual binding still takes precedence
+and prevents the unused object default from being evaluated.
 
 ## Explicit registrations
 

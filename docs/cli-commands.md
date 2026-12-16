@@ -17,7 +17,10 @@ config:
 
 The YAML file is mapped to `CommandsConfigDefinition`, then resolved through the existing typed config pipeline into runtime `CommandsConfig`. The definition supplies list/help metadata without constructing the command. The command class is resolved from the container only when that command is run.
 
-Optional `aliases` may be added as a list of alternative command names. Command names and aliases must be unique.
+Optional `aliases` may be added as a list of alternative command names. Command names and aliases
+must be non-empty, contain no surrounding whitespace and be unique. `list`, `--help` and `-h` are
+reserved by the CLI kernel and cannot be registered as primary names or aliases. Validation remains
+case-sensitive and does not silently normalize invalid definitions.
 
 The former class-string-only entry remains supported as a legacy compatibility form:
 
