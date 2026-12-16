@@ -17,7 +17,7 @@ The framework is intended for projects where predictable control flow and mainta
 
 ## Status
 
-The current stable release is `1.0.2`. Public APIs follow semantic versioning.
+The current stable release is `2.0.0`. Public APIs follow semantic versioning.
 
 ## Design Goals
 
@@ -52,7 +52,7 @@ An HTTP request is expected to run in an isolated PHP request lifecycle.
 ## Installation
 
 ```bash
-composer require johnnyxlemonade/framework:^1.0
+composer require johnnyxlemonade/framework:^2.0
 ```
 
 For local framework development:

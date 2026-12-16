@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.0 - 2026-12-16
+
+### Runtime
+
+- Stabilized container lifetimes, bootstrap failure handling, request-scoped HTTP resolution and
+  database queue processing while preserving the PHP 8.3-8.6 runtime contract.
+- Removed the health fast path so the framework health endpoint uses the standard bootstrap,
+  middleware, routing and controller lifecycle.
+
+### Uploads and Images
+
+- Replaced global upload staging and publication directories with target-local working files and
+  atomic no-overwrite publication.
+- Standardized original and image-variant sharding at depth three and made validated relative
+  storage paths authoritative.
+- Added durable chunk append recovery, replay-safe completion receipts and explicit CLI cleanup for
+  expired sessions and abandoned working files.
+- Strengthened storage-path and symlink validation without adding a separate storage abstraction.
+
 ## 1.0.2 - 2026-12-07
 
 ### Static Analysis
