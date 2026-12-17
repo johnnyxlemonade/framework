@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Tests\Unit\Api\Documentation;
 
+use Composer\InstalledVersions;
 use Lemonade\Framework\Api\Config\ApiConfig;
 use Lemonade\Framework\Api\Config\ApiEndpointConfig;
 use Lemonade\Framework\Api\Config\ApiSecurityConfig;
@@ -103,7 +104,10 @@ final class OpenApiGeneratorTest extends TestCase
         $info = $document['info'] ?? null;
         self::assertIsArray($info);
         self::assertSame('Lemonade Framework API', $info['title'] ?? null);
-        self::assertSame('1.0.2', $info['version'] ?? null);
+        self::assertSame(
+            InstalledVersions::getPrettyVersion('johnnyxlemonade/framework'),
+            $info['version'] ?? null,
+        );
         $servers = $document['servers'] ?? null;
         self::assertIsArray($servers);
         $firstServer = $servers[0] ?? null;

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Tests\Unit\Api\Framework;
 
+use Composer\InstalledVersions;
 use Lemonade\Framework\Api\ApiServiceProvider;
 use Lemonade\Framework\Api\Config\ApiConfig;
 use Lemonade\Framework\Api\Endpoint\ApiAccess;
@@ -60,17 +61,19 @@ final class FrameworkApiEndpointsTest extends TestCase
     public function testGetFrameworkHealthReturnsJson200(): void
     {
         $response = $this->kernel()->run(new ServerRequest('GET', '/api/framework/health'));
+        $frameworkVersion = InstalledVersions::getPrettyVersion('johnnyxlemonade/framework');
 
+        self::assertNotNull($frameworkVersion);
         self::assertSame(200, $response->getStatusCode());
         self::assertSame('application/json; charset=utf-8', $response->getHeaderLine('Content-Type'));
-        self::assertSame('Lemonade Framework / 1.0.2', $response->getHeaderLine('X-Powered-Framework'));
+        self::assertSame('Lemonade Framework / ' . $frameworkVersion, $response->getHeaderLine('X-Powered-Framework'));
         $decoded = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR);
         self::assertIsArray($decoded);
         $data = $decoded['data'] ?? null;
         self::assertIsArray($data);
         self::assertSame('ok', $data['status'] ?? null);
         self::assertSame('Lemonade Framework', $data['service'] ?? null);
-        self::assertSame('1.0.2', $data['version'] ?? null);
+        self::assertSame($frameworkVersion, $data['version'] ?? null);
         $meta = $decoded['meta'] ?? null;
         self::assertIsArray($meta);
         self::assertIsString($meta['timestamp'] ?? null);
@@ -554,10 +557,12 @@ final class FrameworkApiEndpointsTest extends TestCase
         $kernel = $this->kernelProduction();
 
         $response = $kernel->run(new ServerRequest('GET', '/api/framework/health'));
+        $frameworkVersion = InstalledVersions::getPrettyVersion('johnnyxlemonade/framework');
 
+        self::assertNotNull($frameworkVersion);
         self::assertSame(200, $response->getStatusCode());
         self::assertSame('application/json; charset=utf-8', $response->getHeaderLine('Content-Type'));
-        self::assertSame('Lemonade Framework / 1.0.2', $response->getHeaderLine('X-Powered-Framework'));
+        self::assertSame('Lemonade Framework / ' . $frameworkVersion, $response->getHeaderLine('X-Powered-Framework'));
         self::assertTrue($kernel->container()->has(MiddlewareStack::class));
         self::assertTrue($kernel->container()->has(ApiConfig::class));
     }

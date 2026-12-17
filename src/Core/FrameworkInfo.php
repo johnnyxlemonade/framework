@@ -14,13 +14,15 @@ declare(strict_types=1);
 
 namespace Lemonade\Framework\Core;
 
+use Composer\InstalledVersions;
+
 /**
  * Immutable metadata accessor for the framework name, version, and powered-by header values.
  */
 final class FrameworkInfo
 {
     private const string NAME = 'Lemonade Framework';
-    private const string VERSION = '1.0.2';
+    private const string PACKAGE_NAME = 'johnnyxlemonade/framework';
     private const string POWERED_BY_HEADER = 'X-Powered-Framework';
 
     /**
@@ -32,11 +34,11 @@ final class FrameworkInfo
     }
 
     /**
-     * Returns the current framework version constant.
+     * Returns the framework version reported by Composer.
      */
     public function version(): string
     {
-        return self::VERSION;
+        return InstalledVersions::getPrettyVersion(self::PACKAGE_NAME) ?? 'dev-main';
     }
 
     /**
@@ -44,7 +46,7 @@ final class FrameworkInfo
      */
     public function fullName(): string
     {
-        return self::NAME . ' / ' . self::VERSION;
+        return self::NAME . ' / ' . $this->version();
     }
 
     /**

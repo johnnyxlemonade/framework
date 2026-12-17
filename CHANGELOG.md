@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.2 - Unreleased
+
+### Runtime Metadata
+
+- Framework version metadata is now resolved from Composer for root, dependency and development
+  installations instead of being maintained as a source-code constant.
+
 ## 2.0.1 - 2026-12-16
 
 ### Package Metadata
