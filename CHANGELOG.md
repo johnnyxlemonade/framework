@@ -1,6 +1,13 @@
 # Changelog
 
-## 2.0.2 - Unreleased
+## 2.0.3 - 2026-12-22
+
+### Breadcrumbs
+
+- Fixed the mismatched closing tag in the ordered breadcrumb list. The renderer now emits valid
+  `<ol>…</ol>` markup and preserves the existing Schema.org metadata.
+
+## 2.0.2 - 2026-12-17
 
 ### Runtime Metadata
 
