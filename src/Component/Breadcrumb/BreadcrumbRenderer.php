@@ -57,7 +57,7 @@ final readonly class BreadcrumbRenderer
             $html .= '    </li>' . PHP_EOL;
         }
 
-        $html .= '</ul>';
+        $html .= '</ol>';
 
         return $html;
     }

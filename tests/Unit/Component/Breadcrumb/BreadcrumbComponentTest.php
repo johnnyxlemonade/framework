@@ -38,6 +38,8 @@ final class BreadcrumbComponentTest extends TestCase
             ->add('Current <page>', '/current');
 
         $html = (new BreadcrumbRenderer())->render($trail);
+        self::assertStringStartsWith('<ol ', $html);
+        self::assertStringEndsWith('</ol>', $html);
 
         $document = new DOMDocument();
         $previousErrorHandling = libxml_use_internal_errors(true);
